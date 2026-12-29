@@ -125,7 +125,7 @@ fn sends_up_to_the_limit_go_out_at_once() {
     assert!(f.send(3_000));
     assert_eq!(f.token.balance(&f.shop), 5_000);
     assert_eq!(f.wallet().balance, MONEY - 5_000);
-    assert_eq!(f.wallet().hold, None);
+    assert_eq!(f.wallet().hold.len(), 0);
 }
 
 #[test]
@@ -133,7 +133,7 @@ fn a_large_send_is_held() {
     let f = family();
     assert!(!f.send(LIMIT + 1));
     let wallet = f.wallet();
-    let hold = wallet.hold.unwrap();
+    let hold = wallet.hold.first().unwrap();
     assert_eq!(hold.amount, LIMIT + 1);
     assert_eq!(hold.ready_at, START + DAY);
     assert!(hold.first_time);
@@ -149,7 +149,7 @@ fn splitting_a_large_send_does_not_help() {
     }
     assert!(!f.send(1));
     assert_eq!(f.token.balance(&f.shop), 5_000);
-    assert!(!f.wallet().hold.unwrap().first_time);
+    assert!(!f.wallet().hold.first().unwrap().first_time);
 }
 
 #[test]
@@ -208,8 +208,8 @@ fn approving_pays_the_held_address() {
     assert_eq!(f.signer(), f.trusted);
     assert_eq!(f.token.balance(&f.shop), 15_000);
     let wallet = f.wallet();
-    assert_eq!(wallet.hold, None);
-    assert_eq!(wallet.resolved.unwrap().outcome, Outcome::Approved);
+    assert_eq!(wallet.hold.len(), 0);
+    assert_eq!(wallet.resolved.first().unwrap().outcome, Outcome::Approved);
     // The call covered this send, so the daily allowance is untouched.
     assert_eq!(wallet.spent, 0);
 }
@@ -222,7 +222,7 @@ fn rejecting_returns_the_money() {
     assert_eq!(f.signer(), f.trusted);
     assert_eq!(f.token.balance(&f.shop), 0);
     assert_eq!(f.wallet().balance, MONEY);
-    assert_eq!(f.wallet().resolved.unwrap().outcome, Outcome::Rejected);
+    assert_eq!(f.wallet().resolved.first().unwrap().outcome, Outcome::Rejected);
     assert_eq!(
         f.calluf.try_approve(&f.owner, &1),
         Err(Ok(Error::NoSuchHold))

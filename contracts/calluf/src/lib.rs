@@ -3,7 +3,8 @@
 //! total over the limit is held until a trusted person decides, or until the owner's wait is over.
 
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+    contract, contracterror, contractevent, contractimpl, contracttype, token, vec, Address, Env,
+    Vec,
 };
 
 /// The spending window. It starts with the first send, so two limits can pass close together
@@ -81,10 +82,13 @@ pub struct Wallet {
     pub window_start: u64,
     /// Number of the next send. Repeating a send with an old number is refused.
     pub next_id: u32,
-    pub hold: Option<Hold>,
-    pub change: Option<Change>,
-    pub resolved: Option<Resolved>,
-    pub received: Option<Receipt>,
+    // Each list below holds one item or none. The SDK cannot nest `Option<struct>` in a struct.
+    pub hold: Vec<Hold>,
+    pub change: Vec<Change>,
+    /// How the last held send ended.
+    pub resolved: Vec<Resolved>,
+    /// The last money that came in.
+    pub received: Vec<Receipt>,
 }
 
 #[contracttype]
@@ -185,10 +189,10 @@ impl Calluf {
             spent: 0,
             window_start: 0,
             next_id: 1,
-            hold: None,
-            change: None,
-            resolved: None,
-            received: None,
+            hold: vec![&env],
+            change: vec![&env],
+            resolved: vec![&env],
+            received: vec![&env],
         };
         save(&env, &owner, &wallet);
         Ok(())
@@ -202,8 +206,16 @@ impl Calluf {
             wallet.active = true;
             FamilyActivated {}.publish(&env);
         } else {
-            match wallet.change.as_mut() {
-                Some(change) if change.rule == Rule::Trusted(trusted) => change.accepted = true,
+            match wallet.change.first() {
+                Some(change) if change.rule == Rule::Trusted(trusted) => {
+                    wallet.change = vec![
+                        &env,
+                        Change {
+                            accepted: true,
+                            ..change
+                        },
+                    ];
+                }
                 _ => return Err(Error::NoSuchInvite),
             }
         }
@@ -219,10 +231,13 @@ impl Calluf {
             return Err(Error::InvalidAmount);
         }
         wallet.balance += amount;
-        wallet.received = Some(Receipt {
-            amount,
-            at: env.ledger().timestamp(),
-        });
+        wallet.received = vec![
+            &env,
+            Receipt {
+                amount,
+                at: env.ledger().timestamp(),
+            },
+        ];
         save(&env, &owner, &wallet);
         token(&env).transfer(&wallet.trusted, &env.current_contract_address(), &amount);
         Ok(())
@@ -252,7 +267,7 @@ impl Calluf {
         }
         let now = env.ledger().timestamp();
         let within_limit = amount <= wallet.limit - wallet.spent;
-        if !within_limit && wallet.hold.is_some() {
+        if !within_limit && !wallet.hold.is_empty() {
             return Err(Error::HoldWaiting);
         }
 
@@ -267,13 +282,16 @@ impl Calluf {
             pay(&env, &owner, &to, amount);
             SendCompleted {}.publish(&env);
         } else {
-            wallet.hold = Some(Hold {
-                id,
-                first_time: !has_paid(&env, &owner, &to),
-                to,
-                amount,
-                ready_at: now + delay(&env),
-            });
+            wallet.hold = vec![
+                &env,
+                Hold {
+                    id,
+                    first_time: !has_paid(&env, &owner, &to),
+                    to,
+                    amount,
+                    ready_at: now + delay(&env),
+                },
+            ];
             save(&env, &owner, &wallet);
             SendHeld {}.publish(&env);
         }
@@ -316,8 +334,8 @@ impl Calluf {
         } else {
             wallet.limit = limit;
             // An older request to raise the limit must not undo this later.
-            if matches!(&wallet.change, Some(change) if matches!(change.rule, Rule::Limit(_))) {
-                wallet.change = None;
+            if matches!(wallet.change.first(), Some(change) if matches!(change.rule, Rule::Limit(_))) {
+                wallet.change = vec![&env];
             }
         }
         save(&env, &owner, &wallet);
@@ -354,7 +372,7 @@ fn load(env: &Env, owner: &Address) -> Result<Wallet, Error> {
     if now >= wallet.window_start + WINDOW {
         wallet.spent = 0;
     }
-    if let Some(change) = wallet.change.clone() {
+    if let Some(change) = wallet.change.first() {
         if change.accepted && now >= change.ready_at {
             match change.rule {
                 Rule::Limit(limit) => wallet.limit = limit,
@@ -363,7 +381,7 @@ fn load(env: &Env, owner: &Address) -> Result<Wallet, Error> {
                     wallet.trusted = trusted;
                 }
             }
-            wallet.change = None;
+            wallet.change = vec![env];
         }
     }
     Ok(wallet)
@@ -395,7 +413,7 @@ fn resolve(
     id: u32,
     outcome: Outcome,
 ) -> Result<(), Error> {
-    let hold = match wallet.hold.take() {
+    let hold = match wallet.hold.pop_back() {
         Some(hold) if hold.id == id => hold,
         _ => return Err(Error::NoSuchHold),
     };
@@ -406,11 +424,14 @@ fn resolve(
     if !goes_out {
         wallet.balance += hold.amount;
     }
-    wallet.resolved = Some(Resolved {
-        id,
-        amount: hold.amount,
-        outcome,
-    });
+    wallet.resolved = vec![
+        env,
+        Resolved {
+            id,
+            amount: hold.amount,
+            outcome,
+        },
+    ];
     save(env, owner, &wallet);
     if goes_out {
         pay(env, owner, &hold.to, hold.amount);
@@ -433,11 +454,14 @@ fn has_paid(env: &Env, owner: &Address, to: &Address) -> bool {
 /// Replaces any request that is still waiting, and starts the wait again.
 fn request(env: &Env, wallet: &mut Wallet, rule: Rule, accepted: bool) {
     drop_change(env, wallet);
-    wallet.change = Some(Change {
-        rule,
-        accepted,
-        ready_at: env.ledger().timestamp() + delay(env),
-    });
+    wallet.change = vec![
+        env,
+        Change {
+            rule,
+            accepted,
+            ready_at: env.ledger().timestamp() + delay(env),
+        },
+    ];
     RuleChangeRequested {}.publish(env);
 }
 
@@ -445,7 +469,7 @@ fn drop_change(env: &Env, wallet: &mut Wallet) {
     if let Some(Change {
         rule: Rule::Trusted(trusted),
         ..
-    }) = wallet.change.take()
+    }) = wallet.change.pop_back()
     {
         unlink(env, &trusted);
     }
