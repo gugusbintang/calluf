@@ -1,6 +1,7 @@
 #![no_std]
 //! Calluf keeps a parent's money. Small sends go out at once. A send that takes the 24-hour
 //! total over the limit is held until a trusted person decides, or until the owner's wait is over.
+//! Regular payments, such as rent, have their own monthly limit and are not held every time.
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, vec, Address, Env,
@@ -10,6 +11,15 @@ use soroban_sdk::{
 /// The spending window. It starts with the first send, so two limits can pass close together
 /// around the moment it restarts.
 const WINDOW: u64 = 86_400;
+
+/// This limit means that the protection is off.
+const OFF: i128 = i128::MAX;
+
+const MAX_REGULARS: u32 = 10;
+const MAX_HISTORY: u32 = 50;
+
+/// Months follow the calendar in the Philippines.
+const MANILA_OFFSET: u64 = 8 * 3_600;
 
 const DAY_IN_LEDGERS: u32 = 17_280;
 const KEEP_ALIVE: u32 = 90 * DAY_IN_LEDGERS;
@@ -29,7 +39,7 @@ pub struct Hold {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rule {
-    /// `i128::MAX` turns the protection off.
+    /// `OFF` turns the protection off.
     Limit(i128),
     Trusted(Address),
 }
@@ -52,14 +62,36 @@ pub enum Outcome {
     Rejected = 1,
     Released = 2,
     Cancelled = 3,
+    /// Went out at once, within the daily limit.
+    Sent = 4,
+    /// Went out at once, within a regular payment's monthly limit.
+    Regular = 5,
 }
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Resolved {
+pub struct Payment {
     pub id: u32,
+    pub to: Address,
     pub amount: i128,
+    pub at: u64,
     pub outcome: Outcome,
+}
+
+/// Someone the owner pays often. Both people agreed on the monthly limit.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Regular {
+    pub to: Address,
+    /// Zero until the first request is approved and its wait is over.
+    pub limit: i128,
+    pub spent: i128,
+    /// The calendar month that `spent` belongs to.
+    pub month: u64,
+    /// A new or higher limit that is not active yet. Zero when there is none.
+    pub wanted: i128,
+    /// When `wanted` starts. Zero until the trusted person approves.
+    pub ready_at: u64,
 }
 
 #[contracttype]
@@ -88,9 +120,10 @@ pub struct Wallet {
     pub hold: Vec<Hold>,
     pub change: Vec<Change>,
     /// How the last held send ended.
-    pub resolved: Vec<Resolved>,
+    pub resolved: Vec<Payment>,
     /// The last money that came in.
     pub received: Vec<Receipt>,
+    pub regulars: Vec<Regular>,
 }
 
 #[contracttype]
@@ -109,6 +142,7 @@ enum DataKey {
     /// The owner that a trusted person looks after.
     OwnerOf(Address),
     Paid(Address, Address),
+    History(Address),
 }
 
 /// Numbers start at 101 so they are never confused with errors from the token contract.
@@ -128,6 +162,8 @@ pub enum Error {
     NoSuchHold = 110,
     TooEarly = 111,
     NoSuchInvite = 112,
+    TooManyRegulars = 113,
+    NoSuchRegular = 114,
 }
 
 // The events carry no address and no amount. They only count what happened.
@@ -168,6 +204,14 @@ impl Calluf {
         })
     }
 
+    /// The last payments, oldest first, with the ones that were stopped.
+    pub fn history(env: Env, owner: Address) -> Vec<Payment> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::History(owner))
+            .unwrap_or(vec![&env])
+    }
+
     pub fn owner_of(env: Env, trusted: Address) -> Option<Address> {
         env.storage().persistent().get(&DataKey::OwnerOf(trusted))
     }
@@ -195,6 +239,7 @@ impl Calluf {
             change: vec![&env],
             resolved: vec![&env],
             received: vec![&env],
+            regulars: vec![&env],
         };
         save(&env, &owner, &wallet);
         Ok(())
@@ -269,7 +314,13 @@ impl Calluf {
             return Err(Error::NotEnoughMoney);
         }
         let now = env.ledger().timestamp();
-        let within_limit = amount <= wallet.limit - wallet.spent;
+        let regular = find_regular(&wallet, &to).filter(|(_, r)| r.limit > 0);
+        // A regular payment only looks at its own monthly limit, unless the protection is off.
+        let regular = regular.filter(|_| wallet.limit != OFF);
+        let within_limit = match &regular {
+            Some((_, regular)) => amount <= regular.limit - regular.spent,
+            None => amount <= wallet.limit - wallet.spent,
+        };
         if !within_limit && !wallet.hold.is_empty() {
             return Err(Error::HoldWaiting);
         }
@@ -277,11 +328,19 @@ impl Calluf {
         wallet.next_id += 1;
         wallet.balance -= amount;
         if within_limit {
-            if wallet.spent == 0 {
-                wallet.window_start = now;
-            }
-            wallet.spent += amount;
+            let outcome = if let Some((index, mut regular)) = regular {
+                regular.spent += amount;
+                wallet.regulars.set(index, regular);
+                Outcome::Regular
+            } else {
+                if wallet.spent == 0 {
+                    wallet.window_start = now;
+                }
+                wallet.spent += amount;
+                Outcome::Sent
+            };
             save(&env, &owner, &wallet);
+            remember(&env, &owner, id, &to, amount, outcome);
             pay(&env, &owner, &to, amount);
             SendCompleted {}.publish(&env);
         } else {
@@ -355,6 +414,88 @@ impl Calluf {
         Ok(())
     }
 
+    /// Asks for a regular payment, or changes its monthly limit. A lower limit applies now.
+    /// A new or higher one needs the trusted person and then the wait.
+    pub fn ask_regular(env: Env, owner: Address, to: Address, limit: i128) -> Result<(), Error> {
+        owner.require_auth();
+        let mut wallet = load_active(&env, &owner)?;
+        if limit <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if to == env.current_contract_address() {
+            return Err(Error::InvalidRecipient);
+        }
+        let (index, mut regular) = match find_regular(&wallet, &to) {
+            Some(found) => found,
+            None if wallet.regulars.len() >= MAX_REGULARS => return Err(Error::TooManyRegulars),
+            None => {
+                let regular = Regular {
+                    to,
+                    limit: 0,
+                    spent: 0,
+                    month: month(env.ledger().timestamp()),
+                    wanted: 0,
+                    ready_at: 0,
+                };
+                wallet.regulars.push_back(regular.clone());
+                (wallet.regulars.len() - 1, regular)
+            }
+        };
+        regular.ready_at = 0;
+        if limit > regular.limit {
+            regular.wanted = limit;
+            RuleChangeRequested {}.publish(&env);
+        } else {
+            regular.wanted = 0;
+            regular.limit = limit;
+        }
+        wallet.regulars.set(index, regular);
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    /// `limit` ties the yes to the request the trusted person has seen.
+    pub fn accept_regular(env: Env, owner: Address, to: Address, limit: i128) -> Result<(), Error> {
+        let mut wallet = load_active(&env, &owner)?;
+        wallet.trusted.require_auth();
+        let (index, mut regular) = find_regular(&wallet, &to).ok_or(Error::NoSuchRegular)?;
+        if limit <= 0 || regular.wanted != limit || regular.ready_at != 0 {
+            return Err(Error::NoSuchRegular);
+        }
+        regular.ready_at = env.ledger().timestamp() + delay(&env);
+        wallet.regulars.set(index, regular);
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    /// The trusted person says no to a request. An older, lower limit stays.
+    pub fn decline_regular(env: Env, owner: Address, to: Address) -> Result<(), Error> {
+        let mut wallet = load_active(&env, &owner)?;
+        wallet.trusted.require_auth();
+        let (index, mut regular) = find_regular(&wallet, &to).ok_or(Error::NoSuchRegular)?;
+        if regular.wanted == 0 {
+            return Err(Error::NoSuchRegular);
+        }
+        if regular.limit == 0 {
+            wallet.regulars.remove(index);
+        } else {
+            regular.wanted = 0;
+            regular.ready_at = 0;
+            wallet.regulars.set(index, regular);
+        }
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    pub fn remove_regular(env: Env, owner: Address, to: Address) -> Result<(), Error> {
+        owner.require_auth();
+        let mut wallet = load_active(&env, &owner)?;
+        let (index, _) = find_regular(&wallet, &to).ok_or(Error::NoSuchRegular)?;
+        wallet.regulars.remove(index);
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
     pub fn cancel_change(env: Env, owner: Address) -> Result<(), Error> {
         owner.require_auth();
         let mut wallet = load_active(&env, &owner)?;
@@ -387,6 +528,18 @@ fn load(env: &Env, owner: &Address) -> Result<Wallet, Error> {
             }
             wallet.change = vec![env];
         }
+    }
+    for (index, mut regular) in (0..).zip(wallet.regulars.clone()) {
+        if regular.month != month(now) {
+            regular.month = month(now);
+            regular.spent = 0;
+        }
+        if regular.ready_at > 0 && now >= regular.ready_at {
+            regular.limit = regular.wanted;
+            regular.wanted = 0;
+            regular.ready_at = 0;
+        }
+        wallet.regulars.set(index, regular);
     }
     Ok(wallet)
 }
@@ -428,20 +581,58 @@ fn resolve(
     if !goes_out {
         wallet.balance += hold.amount;
     }
-    wallet.resolved = vec![
-        env,
-        Resolved {
-            id,
-            amount: hold.amount,
-            outcome,
-        },
-    ];
+    let payment = remember(env, owner, id, &hold.to, hold.amount, outcome);
+    wallet.resolved = vec![env, payment];
     save(env, owner, &wallet);
     if goes_out {
         pay(env, owner, &hold.to, hold.amount);
     }
     HoldResolved { outcome }.publish(env);
     Ok(())
+}
+
+fn remember(
+    env: &Env,
+    owner: &Address,
+    id: u32,
+    to: &Address,
+    amount: i128,
+    outcome: Outcome,
+) -> Payment {
+    let payment = Payment {
+        id,
+        to: to.clone(),
+        amount,
+        at: env.ledger().timestamp(),
+        outcome,
+    };
+    let mut history = Calluf::history(env.clone(), owner.clone());
+    if history.len() >= MAX_HISTORY {
+        history.pop_front();
+    }
+    history.push_back(payment.clone());
+    let key = DataKey::History(owner.clone());
+    env.storage().persistent().set(&key, &history);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, KEEP_ALIVE / 2, KEEP_ALIVE);
+    payment
+}
+
+fn find_regular(wallet: &Wallet, to: &Address) -> Option<(u32, Regular)> {
+    (0..)
+        .zip(wallet.regulars.iter())
+        .find(|(_, regular)| regular.to == *to)
+}
+
+/// Counts calendar months, so a bill on the first of each month always fits.
+/// Based on Howard Hinnant's `civil_from_days`, where a year starts in March.
+fn month(timestamp: u64) -> u64 {
+    let days = (timestamp + MANILA_OFFSET) / 86_400 + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day_of_year = day - (365 * year + year / 4 - year / 100);
+    (era * 400 + year) * 12 + (5 * day_of_year + 2) / 153
 }
 
 fn pay(env: &Env, owner: &Address, to: &Address, amount: i128) {

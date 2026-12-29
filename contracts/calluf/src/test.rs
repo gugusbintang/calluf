@@ -346,9 +346,147 @@ fn a_new_trusted_person_who_says_yes_early_still_waits() {
 }
 
 #[test]
+fn a_regular_payment_skips_the_call_up_to_its_monthly_limit() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    assert_eq!(f.signer(), f.owner);
+    assert!(!f.send(15_000));
+    f.calluf.cancel(&f.owner, &1);
+
+    f.calluf.accept_regular(&f.owner, &f.shop, &15_000);
+    assert_eq!(f.signer(), f.trusted);
+    f.wait(DAY - 1);
+    assert_eq!(f.wallet().regulars.first().unwrap().limit, 0);
+    f.wait(1);
+
+    assert!(f.send(15_000));
+    assert_eq!(f.token.balance(&f.shop), 15_000);
+    // The daily allowance is untouched, and one peso more is held.
+    assert_eq!(f.wallet().spent, 0);
+    assert!(!f.send(1));
+}
+
+#[test]
+fn a_regular_payment_is_never_added_without_a_yes() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    f.wait(10 * DAY);
+    assert!(!f.send(15_000));
+}
+
+#[test]
+fn the_monthly_limit_restarts_with_the_calendar_month_in_manila() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    f.calluf.accept_regular(&f.owner, &f.shop, &15_000);
+    // START is 15 January 2027, 08:00 UTC. February starts in Manila at 16:00 UTC on 31 January.
+    f.wait(16 * DAY + 8 * 3_600 - 1);
+    assert!(f.send(15_000));
+    assert_eq!(f.wallet().regulars.first().unwrap().spent, 15_000);
+    f.wait(1);
+    assert_eq!(f.wallet().regulars.first().unwrap().spent, 0);
+    // 1 February to 1 March is only 28 days, and rent still goes out.
+    assert!(f.send(15_000));
+    f.wait(28 * DAY - 1);
+    assert_eq!(f.wallet().regulars.first().unwrap().spent, 15_000);
+    f.wait(1);
+    assert!(f.send(10_000));
+}
+
+#[test]
+fn a_higher_monthly_limit_needs_a_new_yes_and_a_lower_one_does_not() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &10_000);
+    f.calluf.accept_regular(&f.owner, &f.shop, &10_000);
+    f.wait(DAY);
+    f.calluf.ask_regular(&f.owner, &f.shop, &20_000);
+    // The yes must match the amount that was asked.
+    assert_eq!(
+        f.calluf.try_accept_regular(&f.owner, &f.shop, &15_000),
+        Err(Ok(Error::NoSuchRegular))
+    );
+    let regular = || f.wallet().regulars.first().unwrap();
+    assert_eq!(regular().limit, 10_000);
+    f.calluf.decline_regular(&f.owner, &f.shop);
+    assert_eq!(f.signer(), f.trusted);
+    assert_eq!((regular().limit, regular().wanted), (10_000, 0));
+
+    f.calluf.ask_regular(&f.owner, &f.shop, &20_000);
+    f.calluf.accept_regular(&f.owner, &f.shop, &20_000);
+    // Asking for another amount after the yes needs a new yes.
+    f.calluf.ask_regular(&f.owner, &f.shop, &90_000);
+    f.wait(DAY);
+    assert_eq!(regular().limit, 10_000);
+    f.calluf.ask_regular(&f.owner, &f.shop, &2_000);
+    assert_eq!((regular().limit, regular().wanted), (2_000, 0));
+}
+
+#[test]
+fn removing_a_regular_payment_works_at_once() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    f.calluf.accept_regular(&f.owner, &f.shop, &15_000);
+    f.wait(DAY);
+    f.calluf.remove_regular(&f.owner, &f.shop);
+    assert_eq!(f.signer(), f.owner);
+    assert!(!f.send(15_000));
+
+    // A declined first request leaves nothing behind.
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    f.calluf.decline_regular(&f.owner, &f.shop);
+    assert_eq!(f.wallet().regulars.len(), 0);
+}
+
+#[test]
+fn bad_regular_payments_are_refused() {
+    let f = family();
+    let contract = f.calluf.address.clone();
+    let ask = |to: &Address, limit: i128| f.calluf.try_ask_regular(&f.owner, to, &limit);
+    assert_eq!(ask(&f.shop, 0), Err(Ok(Error::InvalidAmount)));
+    assert_eq!(ask(&contract, 5), Err(Ok(Error::InvalidRecipient)));
+    for _ in 0..MAX_REGULARS {
+        assert!(ask(&Address::generate(&f.env), 5).is_ok());
+    }
+    assert_eq!(ask(&f.shop, 5), Err(Ok(Error::TooManyRegulars)));
+}
+
+#[test]
+fn history_shows_who_how_much_when_and_how_it_ended() {
+    let f = family();
+    f.send(1_000);
+    f.send(15_000);
+    assert_eq!(f.calluf.history(&f.owner).len(), 1);
+    f.calluf.reject(&f.owner, &2);
+    f.send(20_000);
+    f.wait(60);
+    f.calluf.approve(&f.owner, &3);
+    let history = f.calluf.history(&f.owner);
+    let outcomes = [Outcome::Sent, Outcome::Rejected, Outcome::Approved];
+    assert_eq!(history.len(), 3);
+    for (payment, outcome) in history.iter().zip(outcomes) {
+        assert_eq!((payment.outcome, payment.to), (outcome, f.shop.clone()));
+    }
+    let last = history.last().unwrap();
+    assert_eq!((last.id, last.amount, last.at), (3, 20_000, START + 60));
+    assert_eq!(f.wallet().resolved.first(), Some(last));
+}
+
+#[test]
+fn history_keeps_the_latest_payments() {
+    let f = family();
+    for _ in 0..MAX_HISTORY + 2 {
+        f.send(1);
+    }
+    let history = f.calluf.history(&f.owner);
+    assert_eq!(history.len(), MAX_HISTORY);
+    assert_eq!(history.first().unwrap().id, 3);
+}
+
+#[test]
 fn every_action_needs_a_signature() {
     let f = family();
     f.send(15_000);
+    f.calluf.ask_regular(&f.owner, &f.shop, &1);
     f.env.set_auths(&[]);
     let c = &f.calluf;
     let other = Address::generate(&f.env);
@@ -362,6 +500,10 @@ fn every_action_needs_a_signature() {
     assert!(c.try_change_limit(&f.owner, &1).is_err());
     assert!(c.try_change_trusted(&f.owner, &other).is_err());
     assert!(c.try_cancel_change(&f.owner).is_err());
+    assert!(c.try_ask_regular(&f.owner, &other, &1).is_err());
+    assert!(c.try_accept_regular(&f.owner, &f.shop, &1).is_err());
+    assert!(c.try_decline_regular(&f.owner, &f.shop).is_err());
+    assert!(c.try_remove_regular(&f.owner, &f.shop).is_err());
     f.wait(DAY);
     assert!(c.try_release(&f.owner, &1).is_err());
 }
