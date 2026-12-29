@@ -222,7 +222,10 @@ fn rejecting_returns_the_money() {
     assert_eq!(f.signer(), f.trusted);
     assert_eq!(f.token.balance(&f.shop), 0);
     assert_eq!(f.wallet().balance, MONEY);
-    assert_eq!(f.wallet().resolved.first().unwrap().outcome, Outcome::Rejected);
+    assert_eq!(
+        f.wallet().resolved.first().unwrap().outcome,
+        Outcome::Rejected
+    );
     assert_eq!(
         f.calluf.try_approve(&f.owner, &1),
         Err(Ok(Error::NoSuchHold))

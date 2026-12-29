@@ -334,7 +334,8 @@ impl Calluf {
         } else {
             wallet.limit = limit;
             // An older request to raise the limit must not undo this later.
-            if matches!(wallet.change.first(), Some(change) if matches!(change.rule, Rule::Limit(_))) {
+            if matches!(wallet.change.first(), Some(change) if matches!(change.rule, Rule::Limit(_)))
+            {
                 wallet.change = vec![&env];
             }
         }
