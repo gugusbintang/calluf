@@ -2,6 +2,8 @@
 
 **A family wallet that lets small sends go out at once and holds big ones until you call.**
 
+**Try it: [calluf.vercel.app](https://calluf.vercel.app)**
+
 <p>
   <img src="docs/home.png" width="250" alt="Parent's home screen: 38,000 pesos to use, 3,000 pesos left today without a call" />
   <img src="docs/held.png" width="250" alt="Held send: let's call Dina first, 15,000 pesos not sent yet, your money is safe" />
@@ -64,6 +66,7 @@ There is no backend and no database. Each phone talks directly to Stellar.
 
 | Item | Where |
 |---|---|
+| Live app | [calluf.vercel.app](https://calluf.vercel.app) |
 | Contract on Stellar testnet | [`CCRQZV2EO3QTEP3BE4YLSSPLJZLCBOGXYQLY27UJUQVSBO4XQ63WV5VD`](https://stellar.expert/explorer/testnet/contract/CCRQZV2EO3QTEP3BE4YLSSPLJZLCBOGXYQLY27UJUQVSBO4XQ63WV5VD) |
 | Contract source | [`contracts/calluf/src/lib.rs`](contracts/calluf/src/lib.rs) |
 | Stellar integration | [`src/chain.ts`](src/chain.ts) |
