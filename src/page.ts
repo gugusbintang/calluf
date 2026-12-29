@@ -14,4 +14,5 @@ export const PROTECTION_LIMITS = [
   "A patient scammer can wait until the waiting time is over.",
   "Calluf cannot prove that a call really happened.",
   "The trusted person can make mistakes. They can see and delay a big send, but they can’t take the money.",
+  "Only one big send can wait at a time. Finish or cancel it before the next one.",
 ];

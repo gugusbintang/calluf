@@ -1,9 +1,9 @@
 import { childPage } from "./child.ts";
 import type { Page } from "./page.ts";
 import { parentPage } from "./parent.ts";
-import { decodeInvite, formatDay } from "./rules.ts";
+import { decodeInvite, formatDay, toUnits } from "./rules.ts";
 import * as store from "./store.ts";
-import { h, isBusy, list, setOffline, show, text } from "./ui.ts";
+import { h, isBusy, list, moneyRow, setOffline, show, text } from "./ui.ts";
 
 const REFRESH_MS = 5_000;
 
@@ -52,6 +52,9 @@ function drawLanding(): void {
   show(
     "Small sends go out. Big ones wait for a call.",
     text("Calluf is a wallet for parents who get money from a child abroad."),
+    h("div", { class: "rows" },
+      moneyRow("Nena’s store", toUnits(1_000), "ok", "Sent at once"),
+      moneyRow("Someone new", toUnits(15_000), "wait", "Waits for your call")),
     list([
       "Your parent spends small amounts freely.",
       "A big send waits until the two of you talk.",

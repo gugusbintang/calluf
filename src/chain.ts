@@ -1,17 +1,20 @@
 // The only file that talks to Stellar testnet.
 import { Account, Address, Contract, Keypair, Networks, TransactionBuilder, nativeToScVal, rpc, scValToNative, type xdr } from "@stellar/stellar-sdk";
 
-export const CONTRACT_ID: string = import.meta.env?.VITE_CONTRACT_ID ?? "CCRQZV2EO3QTEP3BE4YLSSPLJZLCBOGXYQLY27UJUQVSBO4XQ63WV5VD";
+export const CONTRACT_ID: string = import.meta.env?.VITE_CONTRACT_ID ?? "CAMXTHXEXHP7KY5C5TJ7VLU2K4HWUIV4VLQOEDQDS2JBNQA4C4IMXHML";
 const FRIENDBOT_URL = "https://friendbot.stellar.org";
 const FEE = "1000000";
 const TX_TIMEOUT_SECONDS = 30;
 
 export const server = new rpc.Server("https://soroban-testnet.stellar.org");
 
-export const Outcome = { Approved: 0, Rejected: 1, Released: 2, Cancelled: 3 } as const;
+export const Outcome = { Approved: 0, Rejected: 1, Released: 2, Cancelled: 3, Sent: 4, Regular: 5 } as const;
 
 export type Hold = { id: number; to: string; amount: bigint; first_time: boolean; ready_at: bigint };
 export type Change = { rule: ["Limit", bigint] | ["Trusted", string]; accepted: boolean; ready_at: bigint };
+export type Payment = { id: number; to: string; amount: bigint; at: bigint; outcome: number };
+/** `limit` is 0 until it starts. `wanted` is a limit that still waits, and `ready_at` is 0 until the trusted person says yes. */
+export type Regular = { to: string; limit: bigint; spent: bigint; wanted: bigint; ready_at: bigint };
 export type Wallet = {
   trusted: string;
   active: boolean;
@@ -21,8 +24,9 @@ export type Wallet = {
   next_id: number;
   hold: Hold | null;
   change: Change | null;
-  resolved: { id: number; amount: bigint; outcome: number } | null;
+  resolved: Payment | null;
   received: { from: string; amount: bigint; at: bigint } | null;
+  regulars: Regular[];
 };
 export type Status = { wallet: Wallet; now: bigint; delay: bigint };
 
@@ -40,6 +44,8 @@ const CONTRACT_ERRORS: Record<number, string> = {
   110: "This request is no longer waiting.",
   111: "It’s a little too early. Try again in a moment.",
   112: "This invite is no longer open.",
+  113: "You have 10 regular payments. Remove one first.",
+  114: "This request has changed. Go back and check it again.",
 };
 
 /** A rule said no. The message is ready to show. */
@@ -98,6 +104,9 @@ export async function getStatus(owner: string): Promise<Status | null> {
   }
 }
 
+/** Oldest first, up to 50. */
+export const getHistory = (owner: string): Promise<Payment[]> => read("history", [address(owner)]);
+
 export const getOwnerOf = async (trusted: string): Promise<string | null> =>
   (await read("owner_of", [address(trusted)])) ?? null;
 
@@ -146,9 +155,14 @@ export const cancel = (parent: Keypair, id: number) => write(parent, "cancel", [
 export const changeLimit = (parent: Keypair, limit: bigint) => write(parent, "change_limit", [self(parent), i128(limit)]);
 export const changeTrusted = (parent: Keypair, trusted: string) => write(parent, "change_trusted", [self(parent), address(trusted)]);
 export const cancelChange = (parent: Keypair) => write(parent, "cancel_change", [self(parent)]);
+export const askRegular = (parent: Keypair, to: string, limit: bigint) => write(parent, "ask_regular", [self(parent), address(to), i128(limit)]);
+export const removeRegular = (parent: Keypair, to: string) => write(parent, "remove_regular", [self(parent), address(to)]);
 
 // Trusted person
 export const accept = (child: Keypair, owner: string) => write(child, "accept", [self(child), address(owner)]);
 export const deposit = (child: Keypair, owner: string, amount: bigint) => write(child, "deposit", [address(owner), i128(amount)]);
 export const approve = (child: Keypair, owner: string, id: number) => write(child, "approve", [address(owner), u32(id)]);
 export const reject = (child: Keypair, owner: string, id: number) => write(child, "reject", [address(owner), u32(id)]);
+export const acceptRegular = (child: Keypair, owner: string, to: string, limit: bigint) =>
+  write(child, "accept_regular", [address(owner), address(to), i128(limit)]);
+export const declineRegular = (child: Keypair, owner: string, to: string) => write(child, "decline_regular", [address(owner), address(to)]);

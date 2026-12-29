@@ -46,5 +46,9 @@ test("waits and days read naturally", () => {
 test("practice accounts are valid and named", () => {
   assert.ok(PRACTICE_PAYEES.every(({ address }) => isAccount(address)));
   assert.equal(payeeName(TRUSTED), "Nena’s store");
+  const other = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
+  assert.equal(payeeName(other), "account GBRP…OX2H");
+  assert.equal(payeeName(other, { [other]: "Aling Rosa", [TRUSTED]: "Not Nena" }), "Aling Rosa");
+  assert.equal(payeeName(TRUSTED, { [TRUSTED]: "Not Nena" }), "Nena’s store");
   assert.equal(OFF, 170141183460469231731687303715884105727n);
 });

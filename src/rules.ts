@@ -64,8 +64,9 @@ export const PRACTICE_PAYEES = [
   { name: "Seller from a chat message", address: "GA5I745RM6AFJDWBZUEMOSRCNK26AGGCIKGSUUOCDTKMPWSBGYRJUU4H" },
 ];
 
-export const payeeName = (address: string): string =>
-  PRACTICE_PAYEES.find((payee) => payee.address === address)?.name ?? `account ${address.slice(0, 4)}…${address.slice(-4)}`;
+/** `saved` holds the names this phone gave to other accounts. */
+export const payeeName = (address: string, saved: Record<string, string> = {}): string =>
+  PRACTICE_PAYEES.find((payee) => payee.address === address)?.name ?? saved[address] ?? `account ${address.slice(0, 4)}…${address.slice(-4)}`;
 
 export const isAccount = (address: string): boolean => StrKey.isValidEd25519PublicKey(address);
 

@@ -1,13 +1,14 @@
 # Calluf
 
-**A family wallet that lets small sends go out at once and holds big ones until you call.**
+**A family wallet that lets small sends and regular bills go out at once, and holds unusual big ones until you call.**
 
 **Try it: [calluf.vercel.app](https://calluf.vercel.app)**
 
 <p>
-  <img src="docs/home.png" width="250" alt="Parent's home screen: 38,000 pesos to use, 3,000 pesos left today without a call" />
-  <img src="docs/held.png" width="250" alt="Held send: let's call Dina first, 15,000 pesos not sent yet, your money is safe" />
-  <img src="docs/decide.png" width="250" alt="Child's screen: Ma wants to send 15,000 pesos to an account she has never paid, approve is locked until the call" />
+  <img src="docs/home.png" width="200" alt="Parent's home screen: 60,000 pesos to use, 5,000 pesos left today without a call" />
+  <img src="docs/held.png" width="200" alt="Held send: let's call Dina first, 15,000 pesos not sent yet, your money is safe" />
+  <img src="docs/decide.png" width="200" alt="Child's screen: Ma wants to send 7,000 pesos to an account she has never paid, approve is locked until the call" />
+  <img src="docs/regular.png" width="200" alt="Regular payments: Landlord needs no call, 15,000 of 15,000 pesos left this month" />
 </p>
 
 Calluf runs on Stellar testnet with practice money. Nothing in it is real money.
@@ -18,7 +19,7 @@ Scammers make people panic, and then the victim presses "Send" themselves. A PIN
 
 In the Philippines, [84% of adults met a scam attempt in one year](https://www.pna.gov.ph/article/84-of-filipino-adults-encountered-scam-attempts-in-past-year), and victims lost ₱10,427 on average.
 
-Many parents there receive money from a child who works abroad. Calluf adds one phone call before a big send, at the moment when it matters most.
+Many parents there receive money from a child who works abroad. Calluf adds one phone call before an unusual big send, at the moment when it matters most. Regular bills, such as rent, do not need a call every time.
 
 ## How it works
 
@@ -26,7 +27,8 @@ Many parents there receive money from a child who works abroad. Calluf adds one 
 2. **Small sends go out at once.** The parent does not ask anyone.
 3. **A big send waits.** When a send takes the 24-hour total over the limit, the contract holds the money. Splitting it into small parts does not help.
 4. **They talk, then decide.** The child calls and presses "Approve" or "Don't send". "Don't send" puts the money back in the parent's balance.
-5. **No answer?** After 24 hours the parent can decide alone. The parent can also cancel at any time.
+5. **Regular bills skip the call.** The parent asks once, for example "Landlord, up to ₱15,000 each month". The child says yes, and it starts 24 hours later. Above that limit, the money waits as usual.
+6. **No answer?** After 24 hours the parent can decide alone. The parent can also cancel at any time.
 
 The rules live in a Soroban smart contract, not in the app. Even a hacked app cannot skip the wait.
 
@@ -38,18 +40,26 @@ The rules live in a Soroban smart contract, not in the app. Even a hacked app ca
 | `approve`, `reject` | Child | Only for the send that is on hold; the address and amount cannot change |
 | `release` | Parent | Only after the wait |
 | `cancel` | Parent | Any time while the send is on hold |
+| `ask_regular`, `accept_regular` | Parent asks, child says yes | Starts after the wait, with its own monthly limit. A lower limit starts now |
+| `decline_regular` | Child | Says no to a request, or stops it before it starts |
+| `remove_regular` | Parent | Works at once |
+| `history` | Anyone, read only | The last 50 payments and how each one ended |
 | `change_limit`, `change_trusted` | Parent | Stricter rules start now, looser rules wait |
 
 ## Key features
 
 - **The child can never take the money.** They can only say yes or no to a send that is on hold.
+- **Regular payments.** The contract checks a separate limit for each calendar month, so rent does not use up the daily limit.
+- **"Message Dina".** One tap opens a ready message with the amount, the person and a link to Calluf.
+- **A clear warning.** When a big send is waiting, the parent sees it before typing a new amount, and can cancel it there.
+- **All payments in one list.** Who, how much, when, what for, and how it ended, also when it was refused or cancelled.
 - **"Approve" stays locked until the call button is pressed.**
 - **Hard to switch off in a panic.** Turning Calluf off, raising the limit or changing the trusted person waits 24 hours, and the child sees the request in the app. Lowering the limit works at once.
 - **A warning about new accounts.** The child sees when the parent has never paid this account before.
 - **No double sends.** Every send has a number, and the contract refuses the same number twice.
 - **Made for parents.** Pesos first, short sentences, large text and buttons, and no crypto words on the main screens.
 - **Works with a weak signal.** The last known balance stays visible offline, and nothing is sent by accident.
-- **Private by design.** Names and phone numbers stay on the two phones and in the invite link. They are never stored on the blockchain.
+- **Private by design.** Names, phone numbers and what a payment is for stay on the phones. The invite link carries only the child's name and number, and what the child calls the parent. They are never stored on the blockchain.
 
 ## Tech stack
 
@@ -67,7 +77,7 @@ There is no backend and no database. Each phone talks directly to Stellar.
 | Item | Where |
 |---|---|
 | Live app | [calluf.vercel.app](https://calluf.vercel.app) |
-| Contract on Stellar testnet | [`CCRQZV2EO3QTEP3BE4YLSSPLJZLCBOGXYQLY27UJUQVSBO4XQ63WV5VD`](https://stellar.expert/explorer/testnet/contract/CCRQZV2EO3QTEP3BE4YLSSPLJZLCBOGXYQLY27UJUQVSBO4XQ63WV5VD) |
+| Contract on Stellar testnet | [`CAMXTHXEXHP7KY5C5TJ7VLU2K4HWUIV4VLQOEDQDS2JBNQA4C4IMXHML`](https://stellar.expert/explorer/testnet/contract/CAMXTHXEXHP7KY5C5TJ7VLU2K4HWUIV4VLQOEDQDS2JBNQA4C4IMXHML) |
 | Contract source | [`contracts/calluf/src/lib.rs`](contracts/calluf/src/lib.rs) |
 | Stellar integration | [`src/chain.ts`](src/chain.ts) |
 

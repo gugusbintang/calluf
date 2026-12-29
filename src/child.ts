@@ -1,10 +1,10 @@
 // The trusted person's screens. They can say yes or no, but they can never use the money.
 import { Keypair } from "@stellar/stellar-sdk";
 import * as chain from "./chain.ts";
-import type { Hold, Status, Wallet } from "./chain.ts";
+import type { Hold, Regular, Status, Wallet } from "./chain.ts";
 import { OFF, cleanName, encodeInvite, formatPesos, formatReady, payeeName, toUnits } from "./rules.ts";
 import * as store from "./store.ts";
-import { InputError, action, actions, big, call, card, field, form, h, link, list, readPesos, readPhone, show, text, textInput, warmCard } from "./ui.ts";
+import { InputError, action, actions, avatar, big, call, card, chip, field, form, h, link, list, pesoField, readPesos, readPhone, shareButton, show, showStep, text, textInput, warmCard } from "./ui.ts";
 import { PROTECTION_LIMITS, type Page } from "./page.ts";
 
 type Family = { owner: string; status: Status };
@@ -67,30 +67,19 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
         field("Your parent’s phone number", parentPhone),
         text("The numbers stay on your two phones and in the invite link.", "soft"),
       ),
+      text("Did you set this up before? Open Calluf in the browser you used then.", "soft"),
     );
   }
 
   function drawShare(): void {
     const { name } = parent();
     const url = `${location.origin}/#${encodeInvite({ trusted: keys().publicKey(), from: record().me, parentName: name })}`;
-    const message = h("p", { role: "status" });
     const box = textInput({ readonly: true, value: url, "aria-label": "Invite link", focus: () => box.select() });
-    const share = async () => {
-      try {
-        if (navigator.share) return await navigator.share({ title: "Calluf", text: `${name}, open this so we can keep your money safe.`, url });
-        await navigator.clipboard.writeText(url);
-        message.textContent = `Copied. Now send it to ${name}.`;
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        message.textContent = "Copy the link above and send it.";
-      }
-    };
     show(
       `Send this link to ${name}`,
       text(`Only send it to ${name}. When ${name} picks a limit, this page changes by itself.`),
       box,
-      link("Share the link", () => void share(), true),
-      message,
+      shareButton("Share the link", name, `${name}, open this so we can keep your money safe:`, url, "main"),
       h("a", { class: "button", href: url, target: "_blank" }, `Trying it alone? Open as ${name}`),
     );
   }
@@ -114,15 +103,36 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     return `${parent().name} asked to ${what}. It can start ${formatReady(ready_at)}.`;
   }
 
+  /** One card for each regular payment, with the buttons that fit its state. */
+  function drawRegular({ to, limit, wanted, ready_at }: Regular) {
+    const { name } = parent();
+    const now = limit > 0n && text(`${payeeName(to)}: up to ${formatPesos(limit)} each month without a call.`);
+    if (wanted === 0n) return card(now);
+    const decline = action(ready_at > 0n ? "Stop this" : "No", () => act(chain.declineRegular(keys(), family!.owner, to)));
+    if (ready_at > 0n) {
+      return card(now, text(`You said yes to ${payeeName(to)}, up to ${formatPesos(wanted)} each month. It starts ${formatReady(ready_at)}.`), actions(decline));
+    }
+    return warmCard(
+      text(`${name} asks to pay ${payeeName(to)} up to ${formatPesos(wanted)} each month without a call.`),
+      now,
+      text("Not sure who this is? Call first.", "soft"),
+      actions(action("Yes, that’s fine", () => act(chain.acceptRegular(keys(), family!.owner, to, wanted))), decline),
+    );
+  }
+
   function drawHome(wallet: Wallet): void {
     const { name, phone } = parent();
+    const needsAnswer = (regular: Regular) => regular.wanted > 0n && regular.ready_at === 0n;
+    const isAsking = wallet.regulars.some(needsAnswer);
     show(
-      "Nothing is waiting",
-      card(text(wallet.limit === OFF ? `Calluf is off. ${name}’s big sends go out at once.` : `${name} can send ${formatPesos(wallet.limit)} in 24 hours without a call.`)),
+      isAsking ? `${name} asks you something` : "Nothing is waiting",
+      ...wallet.regulars.filter(needsAnswer).map(drawRegular),
+      card(chip(wallet.limit === OFF ? "no" : "ok", wallet.limit === OFF ? "Calluf is off" : "Calluf is on"), text(wallet.limit === OFF ? `Calluf is off. ${name}’s big sends go out at once.` : `${name} can send ${formatPesos(wallet.limit)} in 24 hours without a call.`)),
       wallet.change && warmCard(text(changeText(wallet.change)), text("Is this a surprise? Call now.")),
+      ...wallet.regulars.filter((regular) => !needsAnswer(regular)).map(drawRegular),
       h("div", { class: "actions" },
-        wallet.change && call(name, phone),
-        link(`Send money to ${name}`, () => { isSending = true; draw(); }, !wallet.change)),
+        (wallet.change || isAsking) && call(name, phone),
+        link(`Send money to ${name}`, () => { isSending = true; draw(); }, wallet.change || isAsking ? undefined : "main")),
     );
   }
 
@@ -130,8 +140,9 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     const { name } = parent();
     const amount = textInput({ inputmode: "numeric" });
     const close = () => { isSending = false; draw(); };
-    show(
+    showStep(
       `Send money to ${name}`,
+      close,
       form(
         "Send",
         async () => {
@@ -139,12 +150,18 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
           await chain.deposit(keys(), family!.owner, units);
           await refresh();
           isSending = false;
-          show("Sent", card(big(formatPesos(units)), text(`is with ${name} now.`)), link("Done", draw, true));
+          show("Sent", card(big(formatPesos(units)), text(`is with ${name} now.`)), link("Done", draw, "main"));
         },
-        field("How much? (pesos)", amount),
+        pesoField("How much?", amount),
       ),
-      link("Back", close),
     );
+  }
+
+  /** `decide` ends the hold. The screen then says who and how much, not only "done". */
+  async function decide(decision: Promise<void>, title: string, detail: string, isSent: boolean): Promise<void> {
+    await decision;
+    await refresh();
+    show(title, card(chip(isSent ? "ok" : "no", isSent ? "Sent" : "Not sent"), text(detail)), link("OK", draw, "main"));
   }
 
   function drawHold(hold: Hold, change: Wallet["change"]): void {
@@ -154,8 +171,11 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     show(
       `${name} wants to send ${formatPesos(hold.amount)}`,
       warmCard(
-        text(`To ${payeeName(hold.to)}`),
-        text(hold.first_time ? `${name} has never paid this account before.` : `${name} has paid this account before.`),
+        h("div", { class: "row" },
+          avatar(payeeName(hold.to)),
+          h("div", { class: "who" },
+            h("strong", {}, `To ${payeeName(hold.to)}`),
+            text(hold.first_time ? `${name} has never paid this account before.` : `${name} has paid this account before.`))),
       ),
       text("Ask: Who asked for this? Did they say to hurry?"),
       text(`You can’t use ${name}’s money. If nobody answers, ${name} can decide from ${formatReady(hold.ready_at)}.`, "soft"),
@@ -164,10 +184,13 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
           if (!hasCalled) store.markCalled(key);
           setTimeout(draw);
         }),
-        action("Don’t send", () => act(chain.reject(keys(), family!.owner, hold.id))),
-        action(hasCalled ? "Approve" : "Approve (after you call)", () => act(chain.approve(keys(), family!.owner, hold.id)), { disabled: !hasCalled }),
+        action("Don’t send", () =>
+          decide(chain.reject(keys(), family!.owner, hold.id), `Not sent to ${payeeName(hold.to)}`, `${formatPesos(hold.amount)} is back in ${name}’s balance.`, false)),
+        action(hasCalled ? "Approve" : "Approve (after you call)", () =>
+          decide(chain.approve(keys(), family!.owner, hold.id), `${formatPesos(hold.amount)} sent to ${payeeName(hold.to)}`, "You said yes.", true), { disabled: !hasCalled }),
       ),
       change && warmCard(text(changeText(change)), text("Is this a surprise? Talk about it on the call.")),
+      ...family!.status.wallet.regulars.filter((regular) => regular.wanted > 0n).map(drawRegular),
     );
   }
 
