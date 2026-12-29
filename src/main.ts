@@ -34,7 +34,8 @@ function start<T>(create: (refresh: () => Promise<void>) => Page<T>): void {
     } catch (error) {
       console.error(error);
       const last = store.loadSnapshot<T>(snapshotKey);
-      setOffline(last ? `You’re offline. Last checked: ${formatDay(new Date(last.at))}` : "You’re offline. Nothing was sent.");
+      const problem = navigator.onLine ? "Calluf can’t connect right now." : "You’re offline.";
+      setOffline(`${problem} ${last ? `Last checked: ${formatDay(new Date(last.at))}` : "Nothing was sent."}`);
       if (!isFirst) return;
       page.update(last?.value ?? null);
       drawn = fingerprint(last?.value ?? null);

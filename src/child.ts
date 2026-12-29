@@ -125,10 +125,10 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     const needsAnswer = (regular: Regular) => regular.wanted > 0n && regular.ready_at === 0n;
     const isAsking = wallet.regulars.some(needsAnswer);
     show(
-      isAsking ? `${name} asks you something` : "Nothing is waiting",
+      isAsking ? `${name} asks you something` : wallet.change ? `${name} wants to change a rule` : "Nothing is waiting",
+      wallet.change && warmCard(text(changeText(wallet.change)), text("Is this a surprise? Call now.")),
       ...wallet.regulars.filter(needsAnswer).map(drawRegular),
       card(chip(wallet.limit === OFF ? "no" : "ok", wallet.limit === OFF ? "Calluf is off" : "Calluf is on"), text(wallet.limit === OFF ? `Calluf is off. ${name}’s big sends go out at once.` : `${name} can send ${formatPesos(wallet.limit)} in 24 hours without a call.`)),
-      wallet.change && warmCard(text(changeText(wallet.change)), text("Is this a surprise? Call now.")),
       ...wallet.regulars.filter((regular) => !needsAnswer(regular)).map(drawRegular),
       h("div", { class: "actions" },
         (wallet.change || isAsking) && call(name, phone),
