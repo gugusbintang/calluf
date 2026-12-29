@@ -65,6 +65,8 @@ pub struct Resolved {
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receipt {
+    /// Kept here because the trusted person can change later.
+    pub from: Address,
     pub amount: i128,
     pub at: u64,
 }
@@ -234,6 +236,7 @@ impl Calluf {
         wallet.received = vec![
             &env,
             Receipt {
+                from: wallet.trusted.clone(),
                 amount,
                 at: env.ledger().timestamp(),
             },

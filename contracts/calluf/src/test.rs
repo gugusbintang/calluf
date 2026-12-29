@@ -321,6 +321,8 @@ fn a_new_trusted_person_needs_the_wait_and_a_yes() {
     assert_eq!(f.wallet().trusted, f.trusted);
     f.calluf.accept(&mark, &f.owner);
     assert_eq!(f.wallet().trusted, mark);
+    // Old money still shows who really sent it.
+    assert_eq!(f.wallet().received.first().unwrap().from, f.trusted);
 
     f.send(15_000);
     f.calluf.approve(&f.owner, &1);
