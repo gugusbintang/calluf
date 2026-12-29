@@ -1,0 +1,191 @@
+// The trusted person's screens. They can say yes or no, but they can never use the money.
+import { Keypair } from "@stellar/stellar-sdk";
+import * as chain from "./chain.ts";
+import type { Hold, Status, Wallet } from "./chain.ts";
+import { OFF, cleanName, encodeInvite, formatPesos, formatReady, payeeName, toUnits } from "./rules.ts";
+import * as store from "./store.ts";
+import { InputError, action, actions, big, call, card, field, form, h, link, list, readPesos, readPhone, show, text, textInput, warmCard } from "./ui.ts";
+import { PROTECTION_LIMITS, type Page } from "./page.ts";
+
+type Family = { owner: string; status: Status };
+
+export function childPage(refresh: () => Promise<void>): Page<Family> {
+  let family: Family | null = null;
+  let isSending = false;
+
+  const record = () => store.load("child")!;
+  const keys = () => Keypair.fromSecret(record().secret);
+  const parent = () => record().parent;
+
+  async function act(work: Promise<void>): Promise<void> {
+    await work;
+    await refresh();
+    draw();
+  }
+
+  function draw(): void {
+    if (!store.load("child")) return drawStart();
+    const { name } = parent();
+    if (!family) return record().joined ? drawGone() : drawShare();
+    const { wallet } = family.status;
+    const me = keys().publicKey();
+    if (wallet.trusted === me) {
+      if (!wallet.active) return drawAccept(`${name} is ready`, wallet.limit);
+      if (!record().joined) store.save("child", { ...record(), joined: true });
+      if (wallet.hold) return drawHold(wallet.hold, wallet.change);
+      return isSending ? drawSend() : drawHome(wallet);
+    }
+    if (wallet.change?.rule[1] !== me) return drawGone();
+    if (!wallet.change.accepted) return drawAccept(`${name} chose you`, wallet.limit);
+    show("You said yes", card(text(`You become ${name}’s person ${formatReady(wallet.change.ready_at)}.`)));
+  }
+
+  function drawStart(): void {
+    const myName = textInput({ autocomplete: "given-name", maxlength: 30 });
+    const myPhone = textInput({ type: "tel", autocomplete: "tel" });
+    const parentName = textInput({ value: "Ma", maxlength: 30 });
+    const parentPhone = textInput({ type: "tel" });
+    const readName = (input: HTMLInputElement) => {
+      const name = cleanName(input.value);
+      if (!name) throw new InputError("Please fill in both names.");
+      return name;
+    };
+    show(
+      "Invite my parent",
+      text("Do this together on a call. It takes a few minutes."),
+      form(
+        "Make the invite",
+        async () => {
+          const me = { name: readName(myName), phone: readPhone(myPhone), zone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+          const them = { name: readName(parentName), phone: readPhone(parentPhone) };
+          store.save("child", { secret: store.newSecret(), me, parent: them, joined: false });
+          draw();
+        },
+        field("Your name", myName),
+        field("Your phone number", myPhone),
+        field("What do you call your parent?", parentName),
+        field("Your parent’s phone number", parentPhone),
+        text("The numbers stay on your two phones and in the invite link.", "soft"),
+      ),
+    );
+  }
+
+  function drawShare(): void {
+    const { name } = parent();
+    const url = `${location.origin}/#${encodeInvite({ trusted: keys().publicKey(), from: record().me, parentName: name })}`;
+    const message = h("p", { role: "status" });
+    const box = textInput({ readonly: true, value: url, "aria-label": "Invite link", focus: () => box.select() });
+    const share = async () => {
+      try {
+        if (navigator.share) return await navigator.share({ title: "Calluf", text: `${name}, open this so we can keep your money safe.`, url });
+        await navigator.clipboard.writeText(url);
+        message.textContent = `Copied. Now send it to ${name}.`;
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        message.textContent = "Copy the link above and send it.";
+      }
+    };
+    show(
+      `Send this link to ${name}`,
+      text(`Only send it to ${name}. When ${name} picks a limit, this page changes by itself.`),
+      box,
+      link("Share the link", () => void share(), true),
+      message,
+      h("a", { class: "button", href: url, target: "_blank" }, `Trying it alone? Open as ${name}`),
+    );
+  }
+
+  function drawAccept(title: string, limit: bigint): void {
+    const { name } = parent();
+    show(
+      title,
+      card(text(`${name} can send`), big(limit === OFF ? "any amount" : formatPesos(limit)), text("in 24 hours without a call.")),
+      list([
+        `When a bigger send waits, call ${name} first. Then say yes or no.`,
+        `You can’t use ${name}’s money.`,
+        ...PROTECTION_LIMITS,
+      ]),
+      actions(action("Yes, I’ll help", () => act(chain.accept(keys(), family!.owner)), { main: true })),
+    );
+  }
+
+  function changeText({ rule, ready_at }: NonNullable<Wallet["change"]>): string {
+    const what = rule[0] === "Trusted" ? "have a new person instead of you" : rule[1] === OFF ? "turn Calluf off" : `raise the limit to ${formatPesos(rule[1])}`;
+    return `${parent().name} asked to ${what}. It can start ${formatReady(ready_at)}.`;
+  }
+
+  function drawHome(wallet: Wallet): void {
+    const { name, phone } = parent();
+    show(
+      "Nothing is waiting",
+      card(text(wallet.limit === OFF ? `Calluf is off. ${name}’s big sends go out at once.` : `${name} can send ${formatPesos(wallet.limit)} in 24 hours without a call.`)),
+      wallet.change && warmCard(text(changeText(wallet.change)), text("Is this a surprise? Call now.")),
+      h("div", { class: "actions" },
+        wallet.change && call(name, phone),
+        link(`Send money to ${name}`, () => { isSending = true; draw(); }, !wallet.change)),
+    );
+  }
+
+  function drawSend(): void {
+    const { name } = parent();
+    const amount = textInput({ inputmode: "numeric" });
+    const close = () => { isSending = false; draw(); };
+    show(
+      `Send money to ${name}`,
+      form(
+        "Send",
+        async () => {
+          const units = toUnits(readPesos(amount));
+          await chain.deposit(keys(), family!.owner, units);
+          await refresh();
+          isSending = false;
+          show("Sent", card(big(formatPesos(units)), text(`is with ${name} now.`)), link("Done", draw, true));
+        },
+        field("How much? (pesos)", amount),
+      ),
+      link("Back", close),
+    );
+  }
+
+  function drawHold(hold: Hold, change: Wallet["change"]): void {
+    const { name, phone } = parent();
+    const key = `child:${hold.id}`;
+    const hasCalled = store.hasCalled(key);
+    show(
+      `${name} wants to send ${formatPesos(hold.amount)}`,
+      warmCard(
+        text(`To ${payeeName(hold.to)}`),
+        text(hold.first_time ? `${name} has never paid this account before.` : `${name} has paid this account before.`),
+      ),
+      text("Ask: Who asked for this? Did they say to hurry?"),
+      text(`You can’t use ${name}’s money. If nobody answers, ${name} can decide from ${formatReady(hold.ready_at)}.`, "soft"),
+      actions(
+        call(name, phone, () => {
+          if (!hasCalled) store.markCalled(key);
+          setTimeout(draw);
+        }),
+        action("Don’t send", () => act(chain.reject(keys(), family!.owner, hold.id))),
+        action(hasCalled ? "Approve" : "Approve (after you call)", () => act(chain.approve(keys(), family!.owner, hold.id)), { disabled: !hasCalled }),
+      ),
+      change && warmCard(text(changeText(change)), text("Is this a surprise? Talk about it on the call.")),
+    );
+  }
+
+  function drawGone(): void {
+    show("You’re done here", text(`You are no longer ${parent().name}’s person in Calluf.`));
+  }
+
+  return {
+    name: "child",
+    async load() {
+      if (!store.load("child")) return null;
+      const owner = await chain.getOwnerOf(keys().publicKey());
+      const status = owner && (await chain.getStatus(owner));
+      return status ? { owner, status } : null;
+    },
+    isLive: () => Boolean(store.load("child")) && !isSending,
+    key: () => [],
+    update: (next) => { family = next; },
+    draw,
+  };
+}

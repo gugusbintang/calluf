@@ -1,0 +1,17 @@
+export type Page<T> = {
+  name: string;
+  load(): Promise<T | null>;
+  update(value: T | null): void;
+  draw(): void;
+  /** False while a form is open, so a refresh never wipes what someone is typing. */
+  isLive(): boolean;
+  /** Extra values that should redraw the page when they change. */
+  key(): unknown[];
+};
+
+export const PROTECTION_LIMITS = [
+  "Money in GCash or a bank is not protected by Calluf.",
+  "A patient scammer can wait until the waiting time is over.",
+  "Calluf cannot prove that a call really happened.",
+  "The trusted person can make mistakes. They can see and delay a big send, but they can’t take the money.",
+];
