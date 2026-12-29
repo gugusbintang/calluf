@@ -1,0 +1,490 @@
+#![no_std]
+//! Calluf keeps a parent's money. Small sends go out at once. A send that takes the 24-hour
+//! total over the limit is held until a trusted person decides, or until the owner's wait is over.
+
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, token, Address, Env,
+};
+
+/// The spending window. It starts with the first send, so two limits can pass close together
+/// around the moment it restarts.
+const WINDOW: u64 = 86_400;
+
+const DAY_IN_LEDGERS: u32 = 17_280;
+const KEEP_ALIVE: u32 = 90 * DAY_IN_LEDGERS;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hold {
+    pub id: u32,
+    pub to: Address,
+    pub amount: i128,
+    /// The owner has never paid this address before.
+    pub first_time: bool,
+    /// From this moment the owner can decide alone.
+    pub ready_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Rule {
+    /// `i128::MAX` turns the protection off.
+    Limit(i128),
+    Trusted(Address),
+}
+
+/// A looser rule that is still waiting.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Change {
+    pub rule: Rule,
+    /// A new trusted person must also say yes.
+    pub accepted: bool,
+    pub ready_at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Outcome {
+    Approved = 0,
+    Rejected = 1,
+    Released = 2,
+    Cancelled = 3,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Resolved {
+    pub id: u32,
+    pub amount: i128,
+    pub outcome: Outcome,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub amount: i128,
+    pub at: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Wallet {
+    pub trusted: Address,
+    /// False until the trusted person accepts.
+    pub active: bool,
+    /// Money the owner can use. Held money is not part of it.
+    pub balance: i128,
+    pub limit: i128,
+    pub spent: i128,
+    pub window_start: u64,
+    /// Number of the next send. Repeating a send with an old number is refused.
+    pub next_id: u32,
+    pub hold: Option<Hold>,
+    pub change: Option<Change>,
+    pub resolved: Option<Resolved>,
+    pub received: Option<Receipt>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Status {
+    pub wallet: Wallet,
+    pub now: u64,
+    pub delay: u64,
+}
+
+#[contracttype]
+enum DataKey {
+    Token,
+    Delay,
+    Wallet(Address),
+    /// The owner that a trusted person looks after.
+    OwnerOf(Address),
+    Paid(Address, Address),
+}
+
+/// Numbers start at 101 so they are never confused with errors from the token contract.
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    NoWallet = 101,
+    AlreadyActive = 102,
+    NotActive = 103,
+    TrustedTaken = 104,
+    InvalidAmount = 105,
+    InvalidRecipient = 106,
+    NotEnoughMoney = 107,
+    AlreadySent = 108,
+    HoldWaiting = 109,
+    NoSuchHold = 110,
+    TooEarly = 111,
+    NoSuchInvite = 112,
+}
+
+// The events carry no address and no amount. They only count what happened.
+
+#[contractevent]
+pub struct FamilyActivated {}
+
+#[contractevent]
+pub struct SendCompleted {}
+
+#[contractevent]
+pub struct SendHeld {}
+
+#[contractevent]
+pub struct HoldResolved {
+    pub outcome: Outcome,
+}
+
+#[contractevent]
+pub struct RuleChangeRequested {}
+
+#[contract]
+pub struct Calluf;
+
+#[contractimpl]
+impl Calluf {
+    /// `delay` is the wait in seconds before the owner can decide alone and before looser rules apply.
+    pub fn __constructor(env: Env, token: Address, delay: u64) {
+        env.storage().instance().set(&DataKey::Token, &token);
+        env.storage().instance().set(&DataKey::Delay, &delay);
+    }
+
+    pub fn status(env: Env, owner: Address) -> Result<Status, Error> {
+        Ok(Status {
+            wallet: load(&env, &owner)?,
+            now: env.ledger().timestamp(),
+            delay: delay(&env),
+        })
+    }
+
+    pub fn owner_of(env: Env, trusted: Address) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::OwnerOf(trusted))
+    }
+
+    /// The owner picks a person and a limit. Nothing works until that person calls `accept`.
+    pub fn setup(env: Env, owner: Address, trusted: Address, limit: i128) -> Result<(), Error> {
+        owner.require_auth();
+        check_limit(limit)?;
+        if let Ok(old) = load(&env, &owner) {
+            if old.active {
+                return Err(Error::AlreadyActive);
+            }
+            unlink(&env, &old.trusted);
+        }
+        link(&env, &owner, &trusted)?;
+        let wallet = Wallet {
+            trusted,
+            active: false,
+            balance: 0,
+            limit,
+            spent: 0,
+            window_start: 0,
+            next_id: 1,
+            hold: None,
+            change: None,
+            resolved: None,
+            received: None,
+        };
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    /// A trusted person says yes, either at the start or as a replacement.
+    pub fn accept(env: Env, trusted: Address, owner: Address) -> Result<(), Error> {
+        trusted.require_auth();
+        let mut wallet = load(&env, &owner)?;
+        if !wallet.active && wallet.trusted == trusted {
+            wallet.active = true;
+            FamilyActivated {}.publish(&env);
+        } else {
+            match wallet.change.as_mut() {
+                Some(change) if change.rule == Rule::Trusted(trusted) => change.accepted = true,
+                _ => return Err(Error::NoSuchInvite),
+            }
+        }
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    /// Only the trusted person can add money, so "Dina sent you money" is always true.
+    pub fn deposit(env: Env, owner: Address, amount: i128) -> Result<(), Error> {
+        let mut wallet = load_active(&env, &owner)?;
+        wallet.trusted.require_auth();
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        wallet.balance += amount;
+        wallet.received = Some(Receipt {
+            amount,
+            at: env.ledger().timestamp(),
+        });
+        save(&env, &owner, &wallet);
+        token(&env).transfer(&wallet.trusted, &env.current_contract_address(), &amount);
+        Ok(())
+    }
+
+    /// Returns true when the money went out, false when it is held.
+    pub fn send(
+        env: Env,
+        owner: Address,
+        id: u32,
+        to: Address,
+        amount: i128,
+    ) -> Result<bool, Error> {
+        owner.require_auth();
+        let mut wallet = load_active(&env, &owner)?;
+        if id != wallet.next_id {
+            return Err(Error::AlreadySent);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if to == env.current_contract_address() {
+            return Err(Error::InvalidRecipient);
+        }
+        if amount > wallet.balance {
+            return Err(Error::NotEnoughMoney);
+        }
+        let now = env.ledger().timestamp();
+        let within_limit = amount <= wallet.limit - wallet.spent;
+        if !within_limit && wallet.hold.is_some() {
+            return Err(Error::HoldWaiting);
+        }
+
+        wallet.next_id += 1;
+        wallet.balance -= amount;
+        if within_limit {
+            if wallet.spent == 0 {
+                wallet.window_start = now;
+            }
+            wallet.spent += amount;
+            save(&env, &owner, &wallet);
+            pay(&env, &owner, &to, amount);
+            SendCompleted {}.publish(&env);
+        } else {
+            wallet.hold = Some(Hold {
+                id,
+                first_time: !has_paid(&env, &owner, &to),
+                to,
+                amount,
+                ready_at: now + delay(&env),
+            });
+            save(&env, &owner, &wallet);
+            SendHeld {}.publish(&env);
+        }
+        Ok(within_limit)
+    }
+
+    /// `id` ties the decision to the send the trusted person has seen.
+    pub fn approve(env: Env, owner: Address, id: u32) -> Result<(), Error> {
+        let wallet = load(&env, &owner)?;
+        wallet.trusted.require_auth();
+        resolve(&env, &owner, wallet, id, Outcome::Approved)
+    }
+
+    pub fn reject(env: Env, owner: Address, id: u32) -> Result<(), Error> {
+        let wallet = load(&env, &owner)?;
+        wallet.trusted.require_auth();
+        resolve(&env, &owner, wallet, id, Outcome::Rejected)
+    }
+
+    /// The owner sends the held money without an answer, after the wait.
+    pub fn release(env: Env, owner: Address, id: u32) -> Result<(), Error> {
+        owner.require_auth();
+        let wallet = load(&env, &owner)?;
+        resolve(&env, &owner, wallet, id, Outcome::Released)
+    }
+
+    pub fn cancel(env: Env, owner: Address, id: u32) -> Result<(), Error> {
+        owner.require_auth();
+        let wallet = load(&env, &owner)?;
+        resolve(&env, &owner, wallet, id, Outcome::Cancelled)
+    }
+
+    /// A lower limit applies now. A higher one waits.
+    pub fn change_limit(env: Env, owner: Address, limit: i128) -> Result<(), Error> {
+        owner.require_auth();
+        check_limit(limit)?;
+        let mut wallet = load_active(&env, &owner)?;
+        if limit > wallet.limit {
+            request(&env, &mut wallet, Rule::Limit(limit), true);
+        } else {
+            wallet.limit = limit;
+            // An older request to raise the limit must not undo this later.
+            if matches!(&wallet.change, Some(change) if matches!(change.rule, Rule::Limit(_))) {
+                wallet.change = None;
+            }
+        }
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    pub fn change_trusted(env: Env, owner: Address, trusted: Address) -> Result<(), Error> {
+        owner.require_auth();
+        let mut wallet = load_active(&env, &owner)?;
+        link(&env, &owner, &trusted)?;
+        request(&env, &mut wallet, Rule::Trusted(trusted), false);
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    pub fn cancel_change(env: Env, owner: Address) -> Result<(), Error> {
+        owner.require_auth();
+        let mut wallet = load_active(&env, &owner)?;
+        drop_change(&env, &mut wallet);
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+}
+
+/// Reads a wallet as it is right now: a finished window and a finished wait are already applied.
+fn load(env: &Env, owner: &Address) -> Result<Wallet, Error> {
+    let key = DataKey::Wallet(owner.clone());
+    let mut wallet: Wallet = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .ok_or(Error::NoWallet)?;
+    let now = env.ledger().timestamp();
+    if now >= wallet.window_start + WINDOW {
+        wallet.spent = 0;
+    }
+    if let Some(change) = wallet.change.clone() {
+        if change.accepted && now >= change.ready_at {
+            match change.rule {
+                Rule::Limit(limit) => wallet.limit = limit,
+                Rule::Trusted(trusted) => {
+                    unlink(env, &wallet.trusted);
+                    wallet.trusted = trusted;
+                }
+            }
+            wallet.change = None;
+        }
+    }
+    Ok(wallet)
+}
+
+fn load_active(env: &Env, owner: &Address) -> Result<Wallet, Error> {
+    let wallet = load(env, owner)?;
+    if wallet.active {
+        Ok(wallet)
+    } else {
+        Err(Error::NotActive)
+    }
+}
+
+fn save(env: &Env, owner: &Address, wallet: &Wallet) {
+    let storage = env.storage();
+    let key = DataKey::Wallet(owner.clone());
+    storage.persistent().set(&key, wallet);
+    storage
+        .persistent()
+        .extend_ttl(&key, KEEP_ALIVE / 2, KEEP_ALIVE);
+    storage.instance().extend_ttl(KEEP_ALIVE / 2, KEEP_ALIVE);
+}
+
+fn resolve(
+    env: &Env,
+    owner: &Address,
+    mut wallet: Wallet,
+    id: u32,
+    outcome: Outcome,
+) -> Result<(), Error> {
+    let hold = match wallet.hold.take() {
+        Some(hold) if hold.id == id => hold,
+        _ => return Err(Error::NoSuchHold),
+    };
+    if outcome == Outcome::Released && env.ledger().timestamp() < hold.ready_at {
+        return Err(Error::TooEarly);
+    }
+    let goes_out = matches!(outcome, Outcome::Approved | Outcome::Released);
+    if !goes_out {
+        wallet.balance += hold.amount;
+    }
+    wallet.resolved = Some(Resolved {
+        id,
+        amount: hold.amount,
+        outcome,
+    });
+    save(env, owner, &wallet);
+    if goes_out {
+        pay(env, owner, &hold.to, hold.amount);
+    }
+    HoldResolved { outcome }.publish(env);
+    Ok(())
+}
+
+fn pay(env: &Env, owner: &Address, to: &Address, amount: i128) {
+    let key = DataKey::Paid(owner.clone(), to.clone());
+    env.storage().persistent().set(&key, &true);
+    token(env).transfer(&env.current_contract_address(), to, &amount);
+}
+
+fn has_paid(env: &Env, owner: &Address, to: &Address) -> bool {
+    let key = DataKey::Paid(owner.clone(), to.clone());
+    env.storage().persistent().has(&key)
+}
+
+/// Replaces any request that is still waiting, and starts the wait again.
+fn request(env: &Env, wallet: &mut Wallet, rule: Rule, accepted: bool) {
+    drop_change(env, wallet);
+    wallet.change = Some(Change {
+        rule,
+        accepted,
+        ready_at: env.ledger().timestamp() + delay(env),
+    });
+    RuleChangeRequested {}.publish(env);
+}
+
+fn drop_change(env: &Env, wallet: &mut Wallet) {
+    if let Some(Change {
+        rule: Rule::Trusted(trusted),
+        ..
+    }) = wallet.change.take()
+    {
+        unlink(env, &trusted);
+    }
+}
+
+/// One person looks after one owner, so nobody can take over someone else's link.
+fn link(env: &Env, owner: &Address, trusted: &Address) -> Result<(), Error> {
+    let key = DataKey::OwnerOf(trusted.clone());
+    if trusted == owner || env.storage().persistent().has(&key) {
+        return Err(Error::TrustedTaken);
+    }
+    env.storage().persistent().set(&key, owner);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, KEEP_ALIVE / 2, KEEP_ALIVE);
+    Ok(())
+}
+
+fn unlink(env: &Env, trusted: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::OwnerOf(trusted.clone()));
+}
+
+fn check_limit(limit: i128) -> Result<(), Error> {
+    if limit < 0 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
+fn delay(env: &Env) -> u64 {
+    env.storage().instance().get(&DataKey::Delay).unwrap()
+}
+
+fn token(env: &Env) -> token::TokenClient<'_> {
+    let address: Address = env.storage().instance().get(&DataKey::Token).unwrap();
+    token::TokenClient::new(env, &address)
+}
+
+#[cfg(test)]
+mod test;
