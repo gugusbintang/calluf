@@ -84,6 +84,7 @@ pub struct Payment {
 pub struct Regular {
     pub to: Address,
     /// Zero until the first request is approved and its wait is over.
+    /// Also zero after the trusted person stopped it. Then `wanted` is zero too.
     pub limit: i128,
     pub spent: i128,
     /// The calendar month that `spent` belongs to.
@@ -483,6 +484,23 @@ impl Calluf {
             regular.ready_at = 0;
             wallet.regulars.set(index, regular);
         }
+        save(&env, &owner, &wallet);
+        Ok(())
+    }
+
+    /// The trusted person takes back a yes, at once. The entry stays, so the owner can see it.
+    /// The next send to this account follows the daily limit again.
+    pub fn stop_regular(env: Env, owner: Address, to: Address) -> Result<(), Error> {
+        let mut wallet = load_active(&env, &owner)?;
+        wallet.trusted.require_auth();
+        let (index, mut regular) = find_regular(&wallet, &to).ok_or(Error::NoSuchRegular)?;
+        if regular.limit == 0 {
+            return Err(Error::NoSuchRegular);
+        }
+        regular.limit = 0;
+        regular.wanted = 0;
+        regular.ready_at = 0;
+        wallet.regulars.set(index, regular);
         save(&env, &owner, &wallet);
         Ok(())
     }

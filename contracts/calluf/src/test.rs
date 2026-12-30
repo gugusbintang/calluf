@@ -438,6 +438,40 @@ fn removing_a_regular_payment_works_at_once() {
 }
 
 #[test]
+fn the_trusted_person_can_stop_a_regular_payment_at_once() {
+    let f = family();
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    // Nothing to stop before it is active. That request is declined instead.
+    assert_eq!(
+        f.calluf.try_stop_regular(&f.owner, &f.shop),
+        Err(Ok(Error::NoSuchRegular))
+    );
+    f.calluf.accept_regular(&f.owner, &f.shop, &15_000);
+    f.wait(DAY);
+    assert!(f.send(4_000));
+    // A higher limit that is already approved stops with it.
+    f.calluf.ask_regular(&f.owner, &f.shop, &30_000);
+    f.calluf.accept_regular(&f.owner, &f.shop, &30_000);
+    f.calluf.stop_regular(&f.owner, &f.shop);
+    assert_eq!(f.signer(), f.trusted);
+    f.wait(DAY);
+
+    let regular = || f.wallet().regulars.first().unwrap();
+    assert_eq!((regular().limit, regular().wanted), (0, 0));
+    // Back to the daily limit: small sends go out, a big one is held.
+    assert!(f.send(1_000));
+    assert_eq!(f.wallet().spent, 1_000);
+    assert!(!f.send(15_000));
+
+    // Starting again needs a new yes and a new wait.
+    f.calluf.ask_regular(&f.owner, &f.shop, &15_000);
+    assert_eq!((regular().limit, regular().wanted), (0, 15_000));
+    f.calluf.accept_regular(&f.owner, &f.shop, &15_000);
+    f.wait(DAY);
+    assert_eq!(regular().limit, 15_000);
+}
+
+#[test]
 fn bad_regular_payments_are_refused() {
     let f = family();
     let contract = f.calluf.address.clone();
@@ -504,6 +538,7 @@ fn every_action_needs_a_signature() {
     assert!(c.try_accept_regular(&f.owner, &f.shop, &1).is_err());
     assert!(c.try_decline_regular(&f.owner, &f.shop).is_err());
     assert!(c.try_remove_regular(&f.owner, &f.shop).is_err());
+    assert!(c.try_stop_regular(&f.owner, &f.shop).is_err());
     f.wait(DAY);
     assert!(c.try_release(&f.owner, &1).is_err());
 }
