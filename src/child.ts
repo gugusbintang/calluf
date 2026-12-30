@@ -1,21 +1,48 @@
 // The trusted person's screens. They can say yes or no, but they can never use the money.
 import { Keypair } from "@stellar/stellar-sdk";
 import * as chain from "./chain.ts";
-import type { Hold, Regular, Status, Wallet } from "./chain.ts";
-import { OFF, cleanName, encodeInvite, formatPesos, formatReady, payeeName, toUnits } from "./rules.ts";
+import { Outcome, type Hold, type Payment, type Regular, type Status, type Wallet } from "./chain.ts";
+import { OFF, cleanName, encodeInvite, formatDay, formatPesos, formatReady, isPractice, payeeName, shortAccount, toUnits } from "./rules.ts";
 import * as store from "./store.ts";
-import { InputError, action, actions, avatar, big, call, card, chip, field, form, h, link, list, pesoField, readPesos, readPhone, shareButton, show, showStep, text, textInput, warmCard } from "./ui.ts";
+import {
+  InputError, action, actions, alarm, amountText, call, facts, field, form, h, link, list, notice, panel, pesoField, readPesos, readPhone, receipt, row, rows,
+  section, shareButton, show, showStep, state, text, textInput, type Fact, type Tone,
+} from "./ui.ts";
 import { PROTECTION_LIMITS, type Page } from "./page.ts";
 
-type Family = { owner: string; status: Status };
+type Family = { owner: string; status: Status; history: Payment[] };
+
+/** Small sends stay out of this list: the parent spends them freely. */
+const ENDINGS: Partial<Record<number, [Tone, string]>> = {
+  [Outcome.Regular]: ["ok", "Bill paid"],
+  [Outcome.Approved]: ["ok", "You said yes"],
+  [Outcome.Released]: ["wait", "Sent without you"],
+  [Outcome.Rejected]: ["no", "You said no"],
+  [Outcome.Cancelled]: ["no", "Cancelled"],
+};
 
 export function childPage(refresh: () => Promise<void>): Page<Family> {
   let family: Family | null = null;
   let isSending = false;
+  /** The bill this person is about to stop. */
+  let stopping: string | null = null;
 
   const record = () => store.load("child")!;
   const keys = () => Keypair.fromSecret(record().secret);
   const parent = () => record().parent;
+  /** The parent's own word for an account, if they shared it. */
+  const labelOf = (to: string) => (isPractice(to) ? undefined : store.load("labels")?.[to]);
+  const nameOf = (to: string) => labelOf(to) ?? payeeName(to);
+  /** Says where the name comes from, because Calluf cannot check it. */
+  function payeeFact(to: string): Fact {
+    if (isPractice(to)) return ["To", payeeName(to)];
+    const label = labelOf(to);
+    return label
+      ? ["To", label, `${parent().name} calls it this. Account ${shortAccount(to)}`]
+      : ["To", `Account ${shortAccount(to)}`, `Ask ${parent().name} who this is`];
+  }
+  const capital = (words: string) => words.charAt(0).toUpperCase() + words.slice(1);
+  const dayOf = (seconds: bigint) => capital(formatDay(new Date(Number(seconds) * 1000)));
 
   async function act(work: Promise<void>): Promise<void> {
     await work;
@@ -32,12 +59,14 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     if (wallet.trusted === me) {
       if (!wallet.active) return drawAccept(`${name} is ready`, wallet.limit);
       if (!record().joined) store.save("child", { ...record(), joined: true });
+      const bill = wallet.regulars.find(({ to, limit }) => to === stopping && limit > 0n);
+      if (bill) return drawStop(bill);
       if (wallet.hold) return drawHold(wallet.hold, wallet.change);
       return isSending ? drawSend() : drawHome(wallet);
     }
     if (wallet.change?.rule[1] !== me) return drawGone();
     if (!wallet.change.accepted) return drawAccept(`${name} chose you`, wallet.limit);
-    show("You said yes", card(text(`You become ${name}’s person ${formatReady(wallet.change.ready_at)}.`)));
+    show("You said yes", panel(text(`You become ${name}’s person ${formatReady(wallet.change.ready_at)}.`)));
   }
 
   function drawStart(): void {
@@ -88,12 +117,12 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     const { name } = parent();
     show(
       title,
-      card(text(`${name} can send`), big(limit === OFF ? "any amount" : formatPesos(limit)), text("in 24 hours without a call.")),
+      panel(facts(["Without a call", limit === OFF ? "Any amount" : formatPesos(limit), "in 24 hours"], ["Above that", "Waits for you"])),
       list([
         `When a bigger send waits, call ${name} first. Then say yes or no.`,
-        `You can’t use ${name}’s money.`,
-        ...PROTECTION_LIMITS,
+        `You can’t use ${name}’s money, and Calluf does not show you ${name}’s balance or small sends.`,
       ]),
+      h("details", {}, h("summary", {}, "What Calluf cannot do"), list(PROTECTION_LIMITS)),
       actions(action("Yes, I’ll help", () => act(chain.accept(keys(), family!.owner)), { main: true })),
     );
   }
@@ -103,36 +132,108 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     return `${parent().name} asked to ${what}. It can start ${formatReady(ready_at)}.`;
   }
 
-  /** One card for each regular payment, with the buttons that fit its state. */
-  function drawRegular({ to, limit, wanted, ready_at }: Regular) {
+  /** Locks a yes until the call button was pressed. */
+  function callFirst(key: string) {
+    const { name, phone } = parent();
+    const hasCalled = store.hasCalled(key);
+    return {
+      hasCalled,
+      button: call(name, phone, () => {
+        if (!store.hasCalled(key)) store.markCalled(key);
+        setTimeout(draw);
+      }, !hasCalled),
+    };
+  }
+
+  const billKey = ({ to, wanted }: Regular) => `child:bill:${to}:${wanted}`;
+  const isAsking = ({ wanted, ready_at }: Regular) => wanted > 0n && ready_at === 0n;
+
+  /** A yes here opens the door every month, so it needs a call just like a single big send. */
+  function drawBillRequest(bill: Regular) {
+    const { to, limit, wanted } = bill;
     const { name } = parent();
-    const now = limit > 0n && text(`${payeeName(to)}: up to ${formatPesos(limit)} each month without a call.`);
-    if (wanted === 0n) return card(now);
-    const decline = action(ready_at > 0n ? "Stop this" : "No", () => act(chain.declineRegular(keys(), family!.owner, to)));
-    if (ready_at > 0n) {
-      return card(now, text(`You said yes to ${payeeName(to)}, up to ${formatPesos(wanted)} each month. It starts ${formatReady(ready_at)}.`), actions(decline));
-    }
-    return warmCard(
-      text(`${name} asks to pay ${payeeName(to)} up to ${formatPesos(wanted)} each month without a call.`),
-      now,
-      text("Not sure who this is? Call first.", "soft"),
-      actions(action("Yes, that’s fine", () => act(chain.acceptRegular(keys(), family!.owner, to, wanted))), decline),
+    const { hasCalled, button } = callFirst(billKey(bill));
+    return notice(
+      state("wait", `${name} asks for your yes`),
+      facts(payeeFact(to), ["Each month", `Up to ${formatPesos(wanted)}`, limit > 0n ? `Now ${formatPesos(limit)}` : "Without a call"]),
+      text("Ask: Who gave you this account? Is this a bill you already pay?"),
+      actions(
+        button,
+        action(hasCalled ? "Say yes" : "Say yes (after you call)", () => act(chain.acceptRegular(keys(), family!.owner, to, wanted)), { main: hasCalled, disabled: !hasCalled }),
+        action("Say no", () => act(chain.declineRegular(keys(), family!.owner, to))),
+      ),
     );
   }
 
+  function drawBill({ to, limit, wanted, ready_at }: Regular) {
+    const isStopped = limit === 0n && wanted === 0n;
+    return h("div", {},
+      row(nameOf(to), [
+        limit > 0n && h("span", { class: "soft" }, `Up to ${formatPesos(limit)} each month`),
+        ready_at > 0n && h("span", { class: "soft" }, `${formatPesos(wanted)} each month starts ${formatReady(ready_at)}`),
+        isStopped && state("no", "Stopped by you"),
+      ], limit > 0n
+        ? link("Stop", () => { stopping = to; draw(); })
+        : ready_at > 0n && action("Stop", () => act(chain.declineRegular(keys(), family!.owner, to)))));
+  }
+
+  /** Stopping makes the rules stricter, so it needs no call. It does need a second look. */
+  function drawStop({ to, limit }: Regular): void {
+    const { name } = parent();
+    const close = () => { stopping = null; draw(); };
+    showStep(
+      `Stop paying ${nameOf(to)} without a call?`,
+      close,
+      panel(facts(payeeFact(to), ["Now", `Up to ${formatPesos(limit)} each month`, "Without a call"])),
+      list([
+        "This works at once.",
+        `${name} can still pay them. A big amount waits for you again.`,
+        `To start again, ${name} asks and you say yes on a call.`,
+      ]),
+      actions(
+        action("Stop this bill", async () => {
+          await chain.stopRegular(keys(), family!.owner, to);
+          stopping = null;
+          await refresh();
+          draw();
+        }, { main: true }),
+        link("Keep it", close),
+      ),
+    );
+  }
+
+  /** The last sends that went out after the wait, and that this person has not seen yet. */
+  const unseen = () => family!.history.filter(({ id, outcome }) => outcome === Outcome.Released && id > (record().seenResult ?? 0));
+
   function drawHome(wallet: Wallet): void {
     const { name, phone } = parent();
-    const needsAnswer = (regular: Regular) => regular.wanted > 0n && regular.ready_at === 0n;
-    const isAsking = wallet.regulars.some(needsAnswer);
+    const requests = wallet.regulars.filter(isAsking);
+    const bills = wallet.regulars.filter((regular) => !requests.includes(regular));
+    const alone = unseen();
+    const isOff = wallet.limit === OFF;
+    const past = [...family!.history].reverse().filter(({ outcome }) => ENDINGS[outcome]).slice(0, 8);
     show(
-      isAsking ? `${name} asks you something` : wallet.change ? `${name} wants to change a rule` : "Nothing is waiting",
-      wallet.change && warmCard(text(changeText(wallet.change)), text("Is this a surprise? Call now.")),
-      ...wallet.regulars.filter(needsAnswer).map(drawRegular),
-      card(chip(wallet.limit === OFF ? "no" : "ok", wallet.limit === OFF ? "Calluf is off" : "Calluf is on"), text(wallet.limit === OFF ? `Calluf is off. ${name}’s big sends go out at once.` : `${name} can send ${formatPesos(wallet.limit)} in 24 hours without a call.`)),
-      ...wallet.regulars.filter((regular) => !needsAnswer(regular)).map(drawRegular),
+      requests.length ? `${name} asks you something` : wallet.change ? `${name} wants to change a rule` : alone.length ? `${name} sent a big one` : "Nothing is waiting",
+      ...alone.map(({ to, amount, at }) => alarm(
+        h("strong", {}, `${name} sent this after the wait, without your answer.`),
+        facts(payeeFact(to), ["Amount", formatPesos(amount)], ["When", dayOf(at)]))),
+      alone.length > 0 && actions(
+        call(name, phone),
+        link("OK, I’ve seen it", () => { store.save("child", { ...record(), seenResult: Math.max(...alone.map(({ id }) => id)) }); draw(); })),
+      wallet.change && alarm(h("strong", {}, "Is this a surprise? Call now."), text(changeText(wallet.change)), call(name, phone)),
+      ...requests.map(drawBillRequest),
+      panel(
+        state(isOff ? "no" : "ok", isOff ? "Calluf is off" : "Calluf is on"),
+        facts(["Without a call", isOff ? "Any amount" : formatPesos(wallet.limit), isOff ? null : "in 24 hours"], ["Set by", name])),
       h("div", { class: "actions" },
-        (wallet.change || isAsking) && call(name, phone),
-        link(`Send money to ${name}`, () => { isSending = true; draw(); }, wallet.change || isAsking ? undefined : "main")),
+        link(`Send money to ${name}`, () => { isSending = true; draw(); }, wallet.change || requests.length || alone.length ? undefined : "main"),
+        !wallet.change && !requests.length && !alone.length && call(name, phone, undefined, false)),
+      bills.length > 0 && section(`${name}’s bills`, rows(...bills.map(drawBill)), text(`You can stop a bill at any time. ${name} can see it.`, "soft")),
+      section("Big sends and bills",
+        past.length
+          ? rows(...past.map(({ to, amount, at, outcome }) => row(nameOf(to), [h("span", { class: "soft" }, dayOf(at).split(",")[0]), state(...ENDINGS[outcome]!)], amountText(amount))))
+          : panel(text("None yet.")),
+        text(`${name}’s small sends are not shown here.`, "soft")),
     );
   }
 
@@ -150,7 +251,7 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
           await chain.deposit(keys(), family!.owner, units);
           await refresh();
           isSending = false;
-          show("Sent", card(big(formatPesos(units)), text(`is with ${name} now.`)), link("Done", draw, "main"));
+          show(`${formatPesos(units)} sent to ${name}`, receipt("ok", "Sent", units, ["To", name], ["Date", "Just now"]), link("Done", draw, "main"));
         },
         pesoField("How much?", amount),
       ),
@@ -158,39 +259,35 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
   }
 
   /** `decide` ends the hold. The screen then says who and how much, not only "done". */
-  async function decide(decision: Promise<void>, title: string, detail: string, isSent: boolean): Promise<void> {
+  async function decide(decision: Promise<void>, hold: Hold, isSent: boolean): Promise<void> {
     await decision;
     await refresh();
-    show(title, card(chip(isSent ? "ok" : "no", isSent ? "Sent" : "Not sent"), text(detail)), link("OK", draw, "main"));
+    show(
+      isSent ? `${formatPesos(hold.amount)} sent to ${nameOf(hold.to)}` : `Not sent to ${nameOf(hold.to)}`,
+      receipt(isSent ? "ok" : "no", isSent ? "Sent" : "Not sent", hold.amount, payeeFact(hold.to), ["Decided by", "You"]),
+      !isSent && text(`The money is back in ${parent().name}’s balance.`),
+      link("Done", draw, "main"),
+    );
   }
 
   function drawHold(hold: Hold, change: Wallet["change"]): void {
-    const { name, phone } = parent();
-    const key = `child:${hold.id}`;
-    const hasCalled = store.hasCalled(key);
+    const { name } = parent();
+    const { hasCalled, button } = callFirst(`child:${hold.id}`);
     show(
       `${name} wants to send ${formatPesos(hold.amount)}`,
-      warmCard(
-        h("div", { class: "row" },
-          avatar(payeeName(hold.to)),
-          h("div", { class: "who" },
-            h("strong", {}, `To ${payeeName(hold.to)}`),
-            text(hold.first_time ? `${name} has never paid this account before.` : `${name} has paid this account before.`))),
+      notice(
+        state("wait", "Not sent yet"),
+        facts(payeeFact(hold.to), ["Amount", formatPesos(hold.amount)], ["Paid before?", hold.first_time ? "No, never" : "Yes"]),
       ),
-      text("Ask: Who asked for this? Did they say to hurry?"),
-      text(`You can’t use ${name}’s money. If nobody answers, ${name} can decide from ${formatReady(hold.ready_at)}.`, "soft"),
+      section("Ask on the call", list(["Who asked for this money?", "Did they say to hurry, or to keep it secret?", "How do you know this account is theirs?"])),
       actions(
-        call(name, phone, () => {
-          if (!hasCalled) store.markCalled(key);
-          setTimeout(draw);
-        }),
-        action("Don’t send", () =>
-          decide(chain.reject(keys(), family!.owner, hold.id), `Not sent to ${payeeName(hold.to)}`, `${formatPesos(hold.amount)} is back in ${name}’s balance.`, false)),
-        action(hasCalled ? "Approve" : "Approve (after you call)", () =>
-          decide(chain.approve(keys(), family!.owner, hold.id), `${formatPesos(hold.amount)} sent to ${payeeName(hold.to)}`, "You said yes.", true), { disabled: !hasCalled }),
+        button,
+        action("Don’t send", () => decide(chain.reject(keys(), family!.owner, hold.id), hold, false)),
+        action(hasCalled ? "Approve" : "Approve (after you call)", () => decide(chain.approve(keys(), family!.owner, hold.id), hold, true), { disabled: !hasCalled }),
       ),
-      change && warmCard(text(changeText(change)), text("Is this a surprise? Talk about it on the call.")),
-      ...family!.status.wallet.regulars.filter((regular) => regular.wanted > 0n).map(drawRegular),
+      text(`If you don’t answer, ${name} can decide from ${formatReady(hold.ready_at)}.`, "soft"),
+      change && alarm(h("strong", {}, "Is this a surprise? Talk about it on the call."), text(changeText(change))),
+      ...family!.status.wallet.regulars.filter(isAsking).map(drawBillRequest),
     );
   }
 
@@ -203,12 +300,18 @@ export function childPage(refresh: () => Promise<void>): Page<Family> {
     async load() {
       if (!store.load("child")) return null;
       const owner = await chain.getOwnerOf(keys().publicKey());
-      const status = owner && (await chain.getStatus(owner));
-      return status ? { owner, status } : null;
+      if (!owner) return null;
+      const [status, history] = await Promise.all([chain.getStatus(owner), chain.getHistory(owner)]);
+      return status && { owner, status, history };
     },
-    isLive: () => Boolean(store.load("child")) && !isSending,
+    isLive: () => Boolean(store.load("child")) && !isSending && !stopping,
     key: () => [],
-    update: (next) => { family = next; },
+    update(next) {
+      family = next;
+      if (!next) return;
+      const open = next.status.wallet.regulars.filter(isAsking).map(billKey);
+      store.forgetCalls((key) => key.startsWith("child:bill:") && !open.includes(key));
+    },
     draw,
   };
 }

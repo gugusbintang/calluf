@@ -1,7 +1,7 @@
 // The only file that talks to Stellar testnet.
 import { Account, Address, Contract, Keypair, Networks, TransactionBuilder, nativeToScVal, rpc, scValToNative, type xdr } from "@stellar/stellar-sdk";
 
-export const CONTRACT_ID: string = import.meta.env?.VITE_CONTRACT_ID ?? "CAMXTHXEXHP7KY5C5TJ7VLU2K4HWUIV4VLQOEDQDS2JBNQA4C4IMXHML";
+export const CONTRACT_ID: string = import.meta.env?.VITE_CONTRACT_ID ?? "CASU4TJWVBVTQIAGLR6Q7PQL4WOPQYLOMIGZKJ4NNMPF63SUTDTKPJHT";
 const FRIENDBOT_URL = "https://friendbot.stellar.org";
 const FEE = "1000000";
 const TX_TIMEOUT_SECONDS = 30;
@@ -13,7 +13,8 @@ export const Outcome = { Approved: 0, Rejected: 1, Released: 2, Cancelled: 3, Se
 export type Hold = { id: number; to: string; amount: bigint; first_time: boolean; ready_at: bigint };
 export type Change = { rule: ["Limit", bigint] | ["Trusted", string]; accepted: boolean; ready_at: bigint };
 export type Payment = { id: number; to: string; amount: bigint; at: bigint; outcome: number };
-/** `limit` is 0 until it starts. `wanted` is a limit that still waits, and `ready_at` is 0 until the trusted person says yes. */
+/** `limit` is 0 until it starts. `wanted` is a limit that still waits, and `ready_at` is 0 until the trusted person says yes.
+ *  When both limits are 0, the trusted person stopped it. */
 export type Regular = { to: string; limit: bigint; spent: bigint; wanted: bigint; ready_at: bigint };
 export type Wallet = {
   trusted: string;
@@ -166,3 +167,4 @@ export const reject = (child: Keypair, owner: string, id: number) => write(child
 export const acceptRegular = (child: Keypair, owner: string, to: string, limit: bigint) =>
   write(child, "accept_regular", [address(owner), address(to), i128(limit)]);
 export const declineRegular = (child: Keypair, owner: string, to: string) => write(child, "decline_regular", [address(owner), address(to)]);
+export const stopRegular = (child: Keypair, owner: string, to: string) => write(child, "stop_regular", [address(owner), address(to)]);

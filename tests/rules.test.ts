@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { OFF, PRACTICE_PAYEES, cleanPhone, decodeInvite, encodeInvite, formatDay, formatPesos, formatReady, formatWait, isAccount, parsePesos, payeeName, toUnits } from "../src/rules.ts";
+import { OFF, PRACTICE_PAYEES, cleanPhone, decodeInvite, decodeLabel, encodeInvite, encodeLabel, formatDay, formatPesos, formatReady, formatWait, isAccount, isNight, parsePesos, payeeName, toUnits } from "../src/rules.ts";
 
 const TRUSTED = PRACTICE_PAYEES[0].address;
 const INVITE = { trusted: TRUSTED, from: { name: "Dina", phone: "+14155550123", zone: "America/Los_Angeles" }, parentName: "Ma" };
@@ -51,4 +51,19 @@ test("practice accounts are valid and named", () => {
   assert.equal(payeeName(other, { [other]: "Aling Rosa", [TRUSTED]: "Not Nena" }), "Aling Rosa");
   assert.equal(payeeName(TRUSTED, { [TRUSTED]: "Not Nena" }), "Nena’s store");
   assert.equal(OFF, 170141183460469231731687303715884105727n);
+});
+
+test("the parent's name for an account survives the message link, and a broken one is refused", () => {
+  const label = { address: TRUSTED, name: "Dr Reyes & Sons clinic" };
+  assert.deepEqual(decodeLabel(`#${encodeLabel(label)}`), label);
+  assert.equal(decodeLabel("#child"), null);
+  assert.equal(decodeLabel(`#child&to=${TRUSTED}`), null);
+  assert.equal(decodeLabel("#child&to=GABC&as=Clinic"), null);
+});
+
+test("night follows the clock where the child lives", () => {
+  const noonInManila = new Date("2026-12-29T04:00:00Z");
+  assert.equal(isNight(noonInManila, "Asia/Manila"), false);
+  assert.equal(isNight(noonInManila, "America/New_York"), true);
+  assert.equal(isNight(new Date("2026-12-29T16:00:00Z"), "Asia/Manila"), true);
 });

@@ -57,6 +57,19 @@ export function decodeInvite(hash: string): Invite | null {
   return { trusted: get("invite"), from: { name, phone, zone: get("zone") }, parentName: cleanName(get("for")) || "there" };
 }
 
+/** What a parent calls an account. It travels in the message to the child, so it never reaches the blockchain. */
+export type PayeeLabel = { address: string; name: string };
+
+export const encodeLabel = ({ address, name }: PayeeLabel): string => `child&${new URLSearchParams({ to: address, as: name })}`;
+
+/** Anyone can craft this link too, so the child only sees the name as something the parent said. */
+export function decodeLabel(hash: string): PayeeLabel | null {
+  const params = new URLSearchParams(hash.replace(/^#/, ""));
+  const address = params.get("to") ?? "";
+  const name = cleanName(params.get("as") ?? "");
+  return name && StrKey.isValidEd25519PublicKey(address) ? { address, name } : null;
+}
+
 /** Practice accounts on testnet that stand in for people a parent pays. */
 export const PRACTICE_PAYEES = [
   { name: "Nena’s store", address: "GAQ3WM6FPPS7YHXIE2ZTGSAYIZG4XUOLOYP2EEHRWPTNU2Q4NVAWWOMG" },
@@ -66,7 +79,10 @@ export const PRACTICE_PAYEES = [
 
 /** `saved` holds the names this phone gave to other accounts. */
 export const payeeName = (address: string, saved: Record<string, string> = {}): string =>
-  PRACTICE_PAYEES.find((payee) => payee.address === address)?.name ?? saved[address] ?? `account ${address.slice(0, 4)}…${address.slice(-4)}`;
+  PRACTICE_PAYEES.find((payee) => payee.address === address)?.name ?? saved[address] ?? `account ${shortAccount(address)}`;
+
+export const shortAccount = (address: string): string => `${address.slice(0, 4)}…${address.slice(-4)}`;
+export const isPractice = (address: string): boolean => PRACTICE_PAYEES.some((payee) => payee.address === address);
 
 export const isAccount = (address: string): boolean => StrKey.isValidEd25519PublicKey(address);
 
@@ -79,6 +95,12 @@ export function formatWait(seconds: number): string {
 export const formatClock = (date: Date, zone?: string): string =>
   date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", timeZone: zone });
 
+/** Late evening to early morning, when a call may wake someone. */
+export function isNight(date: Date, zone?: string): boolean {
+  const hour = Number(date.toLocaleTimeString("en-US", { hour: "numeric", hourCycle: "h23", timeZone: zone }));
+  return hour >= 22 || hour < 7;
+}
+
 export function formatDay(date: Date, today = new Date()): string {
   const midnight = (value: Date) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
   const days = Math.round((midnight(today) - midnight(date)) / 86_400_000);
@@ -88,6 +110,9 @@ export function formatDay(date: Date, today = new Date()): string {
 
 /** When a wait ends. Rounded up to a full minute, so the screen never promises a time that is too early. */
 export const formatReady = (seconds: bigint, today?: Date): string => formatDay(new Date(Math.ceil(Number(seconds) / 60) * 60_000), today);
+
+/** The number of a send, as people quote it on the phone. */
+export const reference = (id: number): string => `No. ${String(id).padStart(4, "0")}`;
 
 export function greeting(hour: number): string {
   return hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";

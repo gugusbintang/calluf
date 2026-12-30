@@ -14,6 +14,7 @@
     "contract:deploy": "node scripts/deploy-contract.ts"
   },
   "dependencies": {
+    "@fontsource-variable/source-sans-3": "^6.0.1",
     "@stellar/stellar-sdk": "^17.5.0"
   },
   "devDependencies": {

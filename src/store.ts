@@ -4,7 +4,7 @@ import { CONTRACT_ID } from "./chain.ts";
 import type { Contact } from "./rules.ts";
 
 export type ParentRecord = { secret: string; name: string; seenResult: number };
-export type ChildRecord = { secret: string; me: Contact; parent: { name: string; phone: string }; joined: boolean };
+export type ChildRecord = { secret: string; me: Contact; parent: { name: string; phone: string }; joined: boolean; /** The last big payment this person has seen the end of. */ seenResult?: number };
 
 type Shape = {
   parent: ParentRecord;
@@ -14,6 +14,8 @@ type Shape = {
   called: string[];
   /** Names for accounts that the parent typed in. */
   payees: Record<string, string>;
+  /** On the child's phone: what the parent calls an account. */
+  labels: Record<string, string>;
   /** What each send was for, by send number. */
   notes: Record<string, string>;
 };
@@ -35,9 +37,12 @@ export function rememberContact(address: string, contact: Contact): void {
 }
 
 export const rememberPayee = (address: string, name: string): void => save("payees", { ...load("payees"), [address]: name });
+export const rememberLabel = (address: string, name: string): void => save("labels", { ...load("labels"), [address]: name });
 export const rememberNote = (id: number, note: string): void => save("notes", { ...load("notes"), [id]: note });
 
 export const hasCalled = (key: string): boolean => (load("called") ?? []).includes(key);
+/** A new request needs a new call, also when it asks for the same amount as an old one. */
+export const forgetCalls = (isOver: (key: string) => boolean): void => save("called", (load("called") ?? []).filter((key) => !isOver(key)));
 export const markCalled = (key: string): void => save("called", [...(load("called") ?? []), key]);
 
 /** The last status, for when there is no signal. JSON has no bigint, so those are marked. */

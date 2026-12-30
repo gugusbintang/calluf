@@ -20,18 +20,27 @@ const app = document.querySelector<HTMLElement>("#app")!;
 const offlineBar = document.querySelector<HTMLElement>("#offline")!;
 let shownTitle = "";
 
-export const show = (title: string, ...children: Child[]): void => render(title, null, children);
+export const show = (title: string, ...children: Child[]): void => render(title, [heading(title), ...children]);
 
 /** A screen one step deeper, with the way back at the top. */
 export const showStep = (title: string, onBack: () => void, ...children: Child[]): void =>
-  render(title, h("button", { type: "button", class: "back", click: onBack }, icon("back"), "Back"), children);
+  render(title, [h("button", { type: "button", class: "back", click: onBack }, icon("back"), "Back"), heading(title), ...children]);
 
-function render(title: string, back: Node | null, children: Child[]): void {
-  const heading = h("h1", { tabindex: -1 }, title);
-  app.replaceChildren(...(back ? [back] : []), heading, ...children.filter((child): child is Node | string => Boolean(child)));
+/** The home screen: the title and the money sit together in the green area. */
+export const showHero = (title: string, hero: Child[], ...children: Child[]): void =>
+  render(title, [h("div", { class: "hero" }, heading(title), ...hero), ...children]);
+
+/** The front page: words on one side, an example on the other. */
+export const showFront = (title: string, pitch: Child[], ...example: Child[]): void =>
+  render(title, [h("div", { class: "front" }, h("div", { class: "pitch" }, heading(title), ...pitch), h("div", { class: "actions" }, ...example))]);
+
+const heading = (title: string) => h("h1", { tabindex: -1 }, title);
+
+function render(title: string, children: Child[]): void {
+  app.replaceChildren(...children.filter((child): child is Node | string => Boolean(child)));
   if (title === shownTitle) return;
   shownTitle = title;
-  heading.focus();
+  app.querySelector("h1")?.focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
 
@@ -42,8 +51,18 @@ export function setOffline(message: string | null): void {
 
 export const text = (content: string, className?: string) => h("p", { class: className }, content);
 export const big = (content: string) => text(content, "big");
-export const card = (...children: Child[]) => h("div", { class: "card" }, ...children);
-export const warmCard = (...children: Child[]) => h("div", { class: "card warm" }, ...children);
+export const panel = (...children: Child[]) => h("div", { class: "panel" }, ...children);
+/** Something is waiting for an answer. */
+export const notice = (...children: Child[]) => h("div", { class: "notice" }, ...children);
+/** Something may be wrong. */
+export const alarm = (...children: Child[]) => h("div", { class: "notice stop" }, ...children);
+export const rows = (...children: Child[]) => h("div", { class: "rows" }, ...children);
+export const pair = (...children: Child[]) => h("div", { class: "pair" }, ...children);
+
+export type Fact = [label: string, value: string, detail?: string | null] | null | false | undefined;
+/** Label and value pairs. Empty ones are left out. */
+export const facts = (...items: Fact[]) =>
+  h("dl", {}, ...items.map((item) => item && h("div", {}, h("dt", {}, item[0]), h("dd", {}, item[1], item[2] && h("small", {}, item[2])))));
 export const list = (items: string[]) => h("ul", {}, ...items.map((item) => h("li", {}, item)));
 export const actions = (...children: Child[]) => h("div", { class: "actions" }, ...children, warning());
 const warning = () => h("p", { class: "warning", role: "alert", hidden: true });
@@ -55,8 +74,9 @@ export const link = (label: string, onClick: () => void, kind?: Kind) =>
 const ICONS = {
   back: "M15 5l-7 7 7 7",
   home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
-  payments: "M5 4h14v16l-3.5-2-3.5 2-3.5-2L5 20zM9 9h6M9 13h6",
-  regular: "M5 11a7 7 0 0112-4l2 2M19 4v5h-5M19 13a7 7 0 01-12 4l-2-2M5 20v-5h5",
+  history: "M4 12a8 8 0 102.500-5.800L4 8.500M4 4v4.500h4.500M12 8v4.500l3 2",
+  next: "M9 5l7 7-7 7",
+  bills: "M6 3h9l4 4v14H6zM14 3v5h5M9 12h6M9 16h6",
   rules: "M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z",
   phone: "M8 4l2.5 4.5L8.700 10.500c1 2 2.800 3.800 4.800 4.800l2-1.800L20 16c0 3-1.500 4-3.500 4C10 20 4 14 4 7.500 4 5.500 5 4 8 4z",
   wait: "M12 4a8 8 0 100 16 8 8 0 000-16zM12 8v4.500l3 2",
@@ -80,17 +100,30 @@ export function icon(name: IconName): SVGSVGElement {
 }
 
 export type Tone = "ok" | "wait" | "no";
-export const chip = (tone: Tone, label: string) => h("span", { class: `chip ${tone}` }, icon(tone), label);
+export const state = (tone: Tone, label: string) => h("span", { class: `state ${tone}` }, icon(tone), label);
 
-export const avatar = (name: string) => h("span", { class: "avatar", "aria-hidden": "true" }, name.charAt(0).toUpperCase());
+export const avatar = (name: string) => h("span", { class: "avatar", "aria-hidden": "true" }, name.replace(/^account /, "").charAt(0).toUpperCase());
 
-/** One line of money: who, how it ended, and how much. */
-export const moneyRow = (name: string, amount: bigint, tone: Tone, state: string, details: Child[] = [], sign = "") =>
-  h("div", { class: "row" },
-    avatar(name),
-    h("div", { class: "who" }, h("strong", {}, name), ...details),
-    h("strong", { class: "amount" }, `${sign}${formatPesos(amount)}`),
-    h("div", { class: "state" }, chip(tone, state)));
+/** A person or a payment. With `onClick`, the whole line is a button. */
+export function row(name: string, details: Child[], end?: Child, onClick?: () => void) {
+  const content = [avatar(name), h("div", { class: "who" }, h("strong", {}, name), ...details), end];
+  return onClick
+    ? h("button", { type: "button", class: "row", click: onClick }, ...content, icon("next"))
+    : h("div", { class: "row" }, ...content);
+}
+
+export const amountText = (amount: bigint, sign = "") => h("span", { class: "amount" }, `${sign}${formatPesos(amount)}`);
+
+/** Proof of what happened, laid out like the receipts people already share in chats. */
+export const receipt = (tone: Tone, label: string, amount: bigint, ...items: Fact[]) =>
+  h("div", { class: "panel receipt" }, h("div", { class: "total" }, state(tone, label), big(formatPesos(amount))), facts(...items));
+
+/** `now` is the step to do next. Earlier steps are done. */
+export const steps = (now: number, ...items: [title: string, detail: string][]) =>
+  h("ol", { class: "steps" }, ...items.map(([title, detail], index) =>
+    h("li", { class: index < now ? "done" : index === now && "now", "aria-current": index === now && "step" },
+      h("span", { class: "dot", "aria-hidden": "true" }, index < now ? icon("ok") : String(index + 1)),
+      h("div", {}, h("strong", {}, title), detail))));
 
 /** Shows how much is left. The words next to it carry the same meaning. */
 export function meter(part: bigint, whole: bigint) {
@@ -109,18 +142,19 @@ export const call = (name: string, phone: string, onCall = () => {}, main = true
   h("a", { class: main ? "button main" : "button", href: `tel:${phone}`, click: onCall }, icon("phone"), `Call ${name}`);
 
 /** Opens the phone's share sheet with a ready message. Without one, it copies the message and shows it. */
-export function shareButton(label: string, person: string, message: string, url: string, kind?: Kind) {
+export function shareButton(label: string, person: string, message: string, url = "", kind?: Kind) {
+  const whole = [message, url].filter(Boolean).join(" ");
   const result = h("p", { role: "status", hidden: true });
   const share = async () => {
     let note = `Copied. Paste it in your chat with ${person}:`;
     try {
-      if (navigator.share) return await navigator.share({ text: message, url });
-      await navigator.clipboard.writeText(`${message} ${url}`);
+      if (navigator.share) return await navigator.share({ text: whole });
+      await navigator.clipboard.writeText(whole);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       note = `Copy this and send it to ${person}:`;
     }
-    result.replaceChildren(note, h("br"), `${message} ${url}`);
+    result.replaceChildren(note, h("br"), whole);
     result.hidden = false;
   };
   return h("div", { class: "actions" }, link(label, () => void share(), kind), result);
